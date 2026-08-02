@@ -1,5 +1,5 @@
 [package]
-name = "cal-adapter-caldav-plugin"
+name = "adapter-caldav-plugin"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -13,7 +13,7 @@ crate-type = ["rlib"]
 
 [dependencies]
 plugin-sdk.workspace = true
-cal-adapter-caldav = { path = "../cal-adapter-caldav" }
+adapter-caldav = { path = "../adapter-caldav" }
 cal-core.workspace = true
 
 serde.workspace = true

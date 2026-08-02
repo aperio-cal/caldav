@@ -47,7 +47,7 @@
 
 use std::os::raw::{c_char, c_void};
 
-use cal_adapter_caldav::{AuthKind, CaldavAccountConfig, CaldavAdapter, Credentials};
+use adapter_caldav::{AuthKind, CaldavAccountConfig, CaldavAdapter, Credentials};
 use cal_core::adapter::{Capability, Credentials as CalCredentials};
 use cal_core::types::{AttendeeStatus, ContactPhoto, DateRange, NewContact, NewEvent, NewTask};
 use cal_core::{CalendarFeature, ContactsFeature, TasksFeature};
