@@ -539,7 +539,7 @@ impl CaldavAdapter {
             .await
             .map_err(to_core_error)?;
         if ctag.as_deref() == Some(prev_ctag) {
-            let told = contacts::read_cards(&self.http, book_url, unread, &self.credentials)
+            let told = contacts::read_again(&self.http, book_url, unread, &self.credentials)
                 .await
                 .map_err(to_core_error)?;
             if told.entries.is_empty() {
@@ -605,10 +605,14 @@ impl CaldavAdapter {
             .unwrap_or_else(|| sync_token.to_string());
         let (changed, mut deletions) = (result.changed, result.deleted);
         unread.retain(|href| !changed.contains(href) && !deletions.contains(href));
-        unread.extend(changed);
-        let told = contacts::read_cards(&self.http, book_url, unread, &self.credentials)
+        let mut told = contacts::read_cards(&self.http, book_url, changed, &self.credentials)
             .await
             .map_err(to_core_error)?;
+        let again = contacts::read_again(&self.http, book_url, unread, &self.credentials)
+            .await
+            .map_err(to_core_error)?;
+        told.entries.extend(again.entries);
+        told.unread.extend(again.unread);
         let changes = contacts::parse_contact_entries(&told.entries, book_url.as_str());
         let gone = told.entries.into_iter().filter(|it| it.is_gone);
         deletions.extend(gone.map(|it| it.href));
@@ -3584,6 +3588,76 @@ END:VCARD</cr:address-data>
             if unread {
                 assert_eq!(delta.unfetched, ["/book/b.vcf"], "{case}");
                 assert!(adapter.get_contacts(&book).await.is_err(), "{case}");
+            }
+        }
+    }
+
+    /// The request for a card the server cannot answer for fails, and nothing else with it. One
+    /// for what changed is another matter.
+    #[tokio::test]
+    async fn a_card_the_server_fails_over_keeps_nothing_back() {
+        let listed = |names: &[&str], with_cards: bool| {
+            let card = match with_cards {
+                true => "<cr:address-data>BEGIN:VCARD\nUID:a\nFN:a\nEND:VCARD</cr:address-data>",
+                false => "",
+            };
+            let entries = names.iter().map(|it| {
+                format!(
+                    "<d:response><d:href>/book/{it}.vcf</d:href><d:propstat><d:prop>\
+                     <d:getetag>1</d:getetag>{card}</d:prop><d:status>HTTP/1.1 200 OK</d:status>\
+                     </d:propstat></d:response>"
+                )
+            });
+            format!(
+                "<d:multistatus xmlns:d=\"DAV:\" xmlns:cr=\"urn:ietf:params:xml:ns:carddav\" \
+                 xmlns:cs=\"http://calendarserver.org/ns/\">{}<d:response><d:href>/book</d:href>\
+                 <d:propstat><d:prop><cs:getctag>C</cs:getctag></d:prop>\
+                 <d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>\
+                 <d:sync-token>ST2</d:sync-token></d:multistatus>",
+                entries.collect::<String>()
+            )
+        };
+        let waits = "\n/book/b.vcf";
+        for (since, names, fails_over, comes) in [
+            (None, vec!["a", "b"], "b", Some(1)),
+            (Some("sync:ST1"), vec!["a"], "b", Some(1)),
+            (Some("sync:ST1"), vec![], "b", Some(0)),
+            (Some("ctag:C"), vec!["a", "b"], "b", Some(0)),
+            (Some("sync:ST1"), vec!["a"], "a", None),
+        ] {
+            for status in [404, 500, 401] {
+                let case = format!("{since:?} {names:?} {status}");
+                let mut server = Server::new_async().await;
+                for (method, body) in [("REPORT", "sync-collection"), ("PROPFIND", "")] {
+                    let body = mockito::Matcher::Regex(body.into());
+                    let mock = server.mock(method, "/book/").match_body(body);
+                    let mock = mock.with_status(207).with_body(listed(&names, false));
+                    mock.create_async().await;
+                }
+                let told = ("a", 207);
+                let told = Some(told).filter(|(asked, _)| *asked != fails_over);
+                for (asked, status) in told.into_iter().chain([(fails_over, status)]) {
+                    // The first one asked for.
+                    let only = format!("</d:prop>\\s*<d:href>/book/{asked}.vcf");
+                    let body = mockito::Matcher::AllOf(vec![
+                        mockito::Matcher::Regex("multiget".into()),
+                        mockito::Matcher::Regex(only),
+                    ]);
+                    let mock = server.mock("REPORT", "/book/").match_body(body);
+                    let mock = mock.with_status(status).with_body(listed(&["a"], true));
+                    mock.create_async().await;
+                }
+                let book = format!("{}/book/", server.url());
+                let since = since.map(|it| format!("{it}{waits}"));
+                let adapter = build_adapter(&server);
+                let delta = adapter.get_contacts_delta(&book, since.as_deref()).await;
+                let Some(comes) = comes.filter(|_| status != 401) else {
+                    assert!(delta.is_err(), "{case}");
+                    continue;
+                };
+                let delta = delta.unwrap();
+                assert_eq!(delta.changes.len(), comes, "{case}");
+                assert!(delta.new_token.unwrap().ends_with(waits), "{case}");
             }
         }
     }

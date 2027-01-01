@@ -147,8 +147,8 @@ pub struct Cards {
     pub unread: Vec<String>,
 }
 
-/// Asks for the cards `hrefs` name, as the server lists them. What it leaves out is asked for
-/// again, for as long as some of it comes.
+/// Asks for the cards `hrefs` name, as the server lists them, and [again](read_again) for what it
+/// leaves out.
 pub async fn read_cards(
     client: &Client,
     addressbook_url: &Url,
@@ -159,21 +159,52 @@ pub async fn read_cards(
     let book = resource_of(addressbook_url.as_str());
     let book = book.trim_end_matches('/');
     hrefs.retain(|href| resource_of(href).trim_end_matches('/') != book);
+    let told = crate::sync::addressbook_multiget(client, addressbook_url, &hrefs, credentials);
+    let told = told.await?;
+    let mut entries = take_told(&mut hrefs, told);
+    // Nothing of it came: the same once more would bring the same.
+    let unread = match entries.is_empty() {
+        true => hrefs,
+        false => {
+            let again = read_again(client, addressbook_url, hrefs, credentials).await?;
+            entries.extend(again.entries);
+            again.unread
+        }
+    };
+    if !unread.is_empty() {
+        tracing::warn!(
+            count = unread.len(),
+            "the server did not tell some cards of an address book"
+        );
+    }
+    Ok(Cards { entries, unread })
+}
+
+/// Asks for cards the server did not tell, for as long as some of them come. A card it cannot
+/// answer for may be why it answers with an error: they stay unread then, and nothing else
+/// fails for them.
+pub async fn read_again(
+    client: &Client,
+    addressbook_url: &Url,
+    mut unread: Vec<String>,
+    credentials: &Credentials,
+) -> CaldavResult<Cards> {
     let mut entries = Vec::new();
-    while !hrefs.is_empty() {
-        let asked = hrefs.len();
-        let told = crate::sync::addressbook_multiget(client, addressbook_url, &hrefs, credentials);
-        let told = told.await?;
-        entries.extend(take_told(&mut hrefs, told));
-        if hrefs.len() == asked {
-            tracing::warn!(
-                count = asked,
-                "the server did not tell some cards of an address book"
-            );
+    while !unread.is_empty() {
+        let asked = unread.len();
+        let told = crate::sync::addressbook_multiget(client, addressbook_url, &unread, credentials);
+        match told.await {
+            Ok(told) => entries.extend(take_told(&mut unread, told)),
+            Err(err @ CaldavError::Http { status: 401, .. }) => return Err(err),
+            Err(err @ (CaldavError::Http { .. } | CaldavError::Protocol(_))) => {
+                tracing::warn!(?err, "no answer for the cards the server kept back");
+            }
+            Err(err) => return Err(err),
+        }
+        if unread.len() == asked {
             break;
         }
     }
-    let unread = hrefs;
     Ok(Cards { entries, unread })
 }
 
