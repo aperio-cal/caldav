@@ -98,7 +98,6 @@ pub fn parse_vcard(
     // extended into the street line so the cal-core model stays
     // one-string-per-field. Multiple ADR properties become
     // multiple `ContactAddress` entries.
-    let mut addresses: Vec<cal_core::ContactAddress> = Vec::new();
     // Labelled channels are collected WITH the group they belong to, because
     // Apple's custom label rides a separate property that can appear after the
     // one it labels (`item1.TEL:…` … `item1.X-ABLabel:Ferienhaus`). Resolved
@@ -107,6 +106,7 @@ pub fn parse_vcard(
     let mut pending_emails: Vec<(Option<String>, cal_core::ContactValue)> = Vec::new();
     let mut pending_phones: Vec<(Option<String>, cal_core::ContactValue)> = Vec::new();
     let mut pending_urls: Vec<(Option<String>, cal_core::ContactValue)> = Vec::new();
+    let mut pending_addresses: Vec<(Option<String>, cal_core::ContactAddress)> = Vec::new();
     let mut anniversary: Option<NaiveDate> = None;
     let mut job_title: Option<String> = None;
     let mut department: Option<String> = None;
@@ -239,13 +239,12 @@ pub fn parse_vcard(
                     job_title = Some(t);
                 }
             }
-            "BDAY" => {
-                birthday = parse_bday(value);
-            }
+            // A line that says nothing leaves what another one said.
+            "BDAY" => birthday = parse_bday(value).or(birthday),
             "ANNIVERSARY" | "X-ANNIVERSARY" => {
-                anniversary = parse_bday(value);
+                anniversary = parse_bday(value).or(anniversary);
             }
-            "NOTE" => notes = Some(unescape(value)),
+            "NOTE" => notes = Some(unescape(value)).filter(|it| !it.is_empty()).or(notes),
             "REV" => {
                 updated_at = DateTime::parse_from_rfc3339(value)
                     .ok()
@@ -314,7 +313,7 @@ pub fn parse_vcard(
                     || address.postal_code.is_some()
                     || address.country.is_some()
                 {
-                    addresses.push(address);
+                    pending_addresses.push((group.clone(), address));
                 }
             }
             "MEMBER" | "X-ADDRESSBOOKSERVER-MEMBER" => {
@@ -344,20 +343,25 @@ pub fn parse_vcard(
     // WINS over the TYPE parameter: `item1.TEL;TYPE=HOME` + `item1.X-ABLabel:
     // Ferienhaus` means the user renamed that number, and "home" is the
     // leftover Apple keeps for compatibility.
+    let custom = |group: Option<String>| groups.get(&group?).cloned();
     let resolve = |pending: Vec<(Option<String>, cal_core::ContactValue)>| {
         pending
             .into_iter()
-            .map(|(group, mut entry)| {
-                if let Some(custom) = group.and_then(|g| groups.get(&g)) {
-                    entry.label = Some(custom.clone());
-                }
-                entry
+            .map(|(group, entry)| cal_core::ContactValue {
+                label: custom(group).or(entry.label),
+                ..entry
             })
             .collect::<Vec<_>>()
     };
     let emails = resolve(pending_emails);
     let phone_numbers = resolve(pending_phones);
     let urls = resolve(pending_urls);
+    let addresses = pending_addresses.into_iter();
+    let addresses = addresses.map(|(group, entry)| cal_core::ContactAddress {
+        label: custom(group).or(entry.label),
+        ..entry
+    });
+    let addresses = addresses.collect();
 
     let now = Utc::now();
     Ok(Contact {
@@ -904,9 +908,9 @@ pub(crate) fn properties(contact: &NewContact, mut group_seq: usize) -> String {
     // We pack the (possibly multi-line) street into the third
     // component, leaving po-box (0) and extended-address (1) empty
     // — vCard parsers treat consecutive `;;` as "absent" so this
-    // matches what every reasonable server emits. Label rides on
-    // the `TYPE=` parameter; unrecognised labels still emit as a
-    // TYPE so the round-trip preserves user intent.
+    // matches what every reasonable server emits. The label rides on the
+    // `TYPE=` parameter, the user's own word on an `X-ABLabel` as with a
+    // number (`write_channel`).
     for address in &contact.addresses {
         if address.street.is_none()
             && address.city.is_none()
@@ -916,24 +920,34 @@ pub(crate) fn properties(contact: &NewContact, mut group_seq: usize) -> String {
         {
             continue;
         }
-        let type_param = address
-            .label
-            .as_deref()
-            .filter(|s| !s.is_empty())
-            .map(|s| format!(";TYPE={}", escape_param(s)))
-            .unwrap_or_default();
+        let label = address.label.as_deref().map(str::trim);
+        let label = label.filter(|it| !it.is_empty());
+        let (known, custom) = match label {
+            Some("home" | "work" | "other") => (label, None),
+            _ => (None, label),
+        };
+        let type_param = known.map(|it| format!(";TYPE={it}")).unwrap_or_default();
+        let group = custom.map(|_| {
+            group_seq += 1;
+            format!("item{group_seq}")
+        });
+        let prefix = group.as_ref().map(|it| format!("{it}."));
         // Street can hold an embedded newline from the parse-side
         // fold of po-box / extended into street. vCard escapes `\n`
         // as `\\n` (literal backslash-n) — the `escape` helper
         // already does that.
         out.push_str(&format!(
-            "ADR{type_param}:;;{};{};{};{};{}\r\n",
+            "{}ADR{type_param}:;;{};{};{};{};{}\r\n",
+            prefix.unwrap_or_default(),
             escape(address.street.as_deref().unwrap_or("")),
             escape(address.city.as_deref().unwrap_or("")),
             escape(address.region.as_deref().unwrap_or("")),
             escape(address.postal_code.as_deref().unwrap_or("")),
             escape(address.country.as_deref().unwrap_or("")),
         ));
+        if let (Some(group), Some(custom)) = (group, custom) {
+            out.push_str(&format!("{group}.X-ABLabel:{}\r\n", escape(custom)));
+        }
     }
     out
 }

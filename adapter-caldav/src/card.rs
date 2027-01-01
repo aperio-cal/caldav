@@ -654,6 +654,38 @@ mod tests {
         });
         let gone = vec!["ORG:A;Engines", "TITLE:Lady", "TITLE:Countess"];
         assert_eq!(as_strs(&changed), (gone, vec![]));
+
+        // A line that says nothing, behind one that does, clears nothing.
+        let card = "BEGIN:VCARD\r\nFN:Ada\r\nNOTE:one\r\n\
+            NOTE:\r\nBDAY:18151210\r\nBDAY:unknown\r\nEND:VCARD\r\n";
+        let changed = edited(card, |it| it.job_title = Some("Countess".into()));
+        assert_eq!(as_strs(&changed), (vec![], vec!["TITLE:Countess"]));
+    }
+
+    /// Of two addresses the one that goes does not leave its name to the other.
+    #[test]
+    fn an_address_keeps_its_own_label() {
+        let card = "BEGIN:VCARD\r\nFN:Ada\r\nitem2.ADR;type=pref:;;Markt 1;Ulm;;89073;\r\n\
+            item2.X-ABLabel:Büro\r\nitem3.ADR:;;Seestr. 1;Ulm;;89073;\r\n\
+            item3.X-ABLabel:Ferienhaus\r\nEND:VCARD\r\n";
+        let changed = edited(card, |it| {
+            it.addresses.remove(0);
+            it.addresses[0].postal_code = Some("89075".into());
+        });
+        let gone = vec![
+            "item2.ADR;type=pref:;;Markt 1;Ulm;;89073;",
+            "item2.X-ABLabel:Büro",
+            "item3.ADR:;;Seestr. 1;Ulm;;89073;",
+        ];
+        let come = vec!["item3.ADR:;;Seestr. 1;Ulm;;89075;"];
+        assert_eq!(as_strs(&changed), (gone, come));
+
+        let new = edited(card, |it| {
+            it.addresses.remove(0);
+            it.addresses[0].label = Some("Hafen".into());
+        });
+        let come = vec!["item4.ADR:;;Seestr. 1;Ulm;;89073;", "item4.X-ABLabel:Hafen"];
+        assert_eq!(as_strs(&new).1, come);
     }
 
     /// Of several the order is the contact's, and none is written twice.

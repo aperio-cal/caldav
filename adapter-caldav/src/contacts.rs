@@ -128,20 +128,71 @@ pub async fn get_contacts(
     client: &Client,
     addressbook_url: &Url,
     credentials: &Credentials,
-) -> CaldavResult<Vec<Contact>> {
+) -> CaldavResult<InBook> {
     // Two-step robust read (see module docs): enumerate the resource
     // hrefs, then multiget the vCard bodies. The collection's own href
     // comes back with no `address-data` and is dropped by
     // `parse_contact_entries`.
     let hrefs = crate::sync::list_resource_hrefs(client, addressbook_url, credentials).await?;
     if hrefs.is_empty() {
-        return Ok(Vec::new());
+        return Ok(InBook::default());
     }
     let entries =
         crate::sync::addressbook_multiget(client, addressbook_url, &hrefs, credentials).await?;
     let mut contacts = parse_contact_entries(&entries, addressbook_url.as_str());
     name_members(&mut contacts);
-    Ok(contacts)
+    let unread = untold(hrefs, &entries);
+    Ok(InBook { contacts, unread })
+}
+
+/// Those of `hrefs` of which `entries` tell neither a card nor that they are gone.
+pub fn untold(mut hrefs: Vec<String>, entries: &[ResponseEntry]) -> Vec<String> {
+    let told = entries
+        .iter()
+        .filter(|it| it.address_data.is_some() || it.is_gone);
+    let told: HashSet<String> = told.map(|it| resource_of(&it.href)).collect();
+    hrefs.retain(|href| !told.contains(&resource_of(href)));
+    if !hrefs.is_empty() {
+        tracing::warn!(
+            count = hrefs.len(),
+            "the server did not tell some cards of an address book"
+        );
+    }
+    hrefs
+}
+
+/// What a server tells of an address book.
+#[derive(Debug, Default)]
+pub struct InBook {
+    pub contacts: Vec<Contact>,
+    /// The resources it lists and did not tell.
+    pub unread: Vec<String>,
+}
+
+/// The resource `href` names, however it is spelled: with its server or without, and with more or
+/// fewer characters escaped.
+fn resource_of(href: &str) -> String {
+    let path = match Url::parse(href) {
+        Ok(url) => url.path().to_owned(),
+        Err(_) => href.to_owned(),
+    };
+    let mut plain = Vec::with_capacity(path.len());
+    let mut rest = path.as_bytes();
+    while let [first, after @ ..] = rest {
+        let escaped = after.get(..2).filter(|_| *first == b'%');
+        let escaped = escaped.and_then(|it| std::str::from_utf8(it).ok());
+        match escaped.and_then(|it| u8::from_str_radix(it, 16).ok()) {
+            Some(byte) => {
+                plain.push(byte);
+                rest = &after[2..];
+            }
+            None => {
+                plain.push(*first);
+                rest = after;
+            }
+        }
+    }
+    String::from_utf8_lossy(&plain).into_owned()
 }
 
 /// The UID of the card `contact` was read from, if it has one.
@@ -201,7 +252,7 @@ async fn known_members(
         return Ok(members);
     }
     let book = get_contacts(client, addressbook_url, credentials).await;
-    let book = book.map_err(CaldavError::of_a_read)?;
+    let book = book.map_err(CaldavError::of_a_read)?.contacts;
     let mut taken: HashSet<String> = members.iter().map(member_key).collect();
     let mut known = Vec::with_capacity(members.len());
     for member in members {
@@ -888,14 +939,38 @@ END:VCARD&#13;
         }
     }
 
+    /// A card the server lists and does not tell is not gone. One it says is gone is, and how it
+    /// spells an address does not matter.
+    #[test]
+    fn a_card_that_was_not_told_is_named() {
+        let entry = |href: &str, card: Option<&str>, is_gone| ResponseEntry {
+            href: href.into(),
+            address_data: card.map(Into::into),
+            is_gone,
+            ..ResponseEntry::default()
+        };
+        let entries = [
+            entry("https://x.example/book/a@b.vcf", Some("BEGIN:VCARD"), false),
+            entry("/book/silent.vcf", None, false),
+            entry("/book/gone.vcf", None, true),
+        ];
+        let hrefs = ["a%40b", "silent", "gone", "100%", "missing"];
+        let hrefs = hrefs.map(|it| format!("/book/{it}.vcf")).to_vec();
+        let untold = untold(hrefs, &entries);
+        assert_eq!(
+            untold,
+            ["/book/silent.vcf", "/book/100%.vcf", "/book/missing.vcf"]
+        );
+    }
+
     /// Apple names the members of a group by their cards. Each has the name and the first
     /// address that stand there, and somebody unknown comes last.
     #[tokio::test]
     async fn a_group_has_the_members_it_names_by_their_cards() {
         let mut server = Server::new_async().await;
         let (url, _held) = book(&mut server).await;
-        let contacts = get_contacts(&client(), &url, &creds(&server.url())).await;
-        let contacts = contacts.unwrap();
+        let book = get_contacts(&client(), &url, &creds(&server.url())).await;
+        let contacts = book.unwrap().contacts;
         let team = contacts.iter().find(|it| it.members.is_some()).unwrap();
         let members = [
             named("Cy", "", "CY"),
@@ -986,7 +1061,10 @@ END:VCARD&#13;
                 .with_header("etag", "\"h\"")
                 .create_async()
                 .await;
-            let contacts = get_contacts(&client(), &url, &creds).await.unwrap();
+            let contacts = get_contacts(&client(), &url, &creds)
+                .await
+                .unwrap()
+                .contacts;
             let mut team = contacts
                 .into_iter()
                 .find(|it| it.members.is_some())
@@ -1077,9 +1155,11 @@ END:VCARD&#13;
             .await;
 
         let book = Url::parse(&format!("{}/addressbooks/alice/main/", server.url())).unwrap();
-        let contacts = get_contacts(&client(), &book, &creds(&server.url()))
+        let book = get_contacts(&client(), &book, &creds(&server.url()))
             .await
             .unwrap();
+        assert_eq!(book.unread, Vec::<String>::new());
+        let contacts = book.contacts;
         assert_eq!(contacts.len(), 2);
         let max = contacts
             .iter()
