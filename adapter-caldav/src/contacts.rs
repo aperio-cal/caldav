@@ -121,44 +121,80 @@ fn to_contact_list(home_url: &Url, entry: ResponseEntry) -> ContactList {
 
 /// Read every contact in an address book in two steps: a Depth-1
 /// PROPFIND to enumerate the vCard resource hrefs, then an
-/// `addressbook-multiget` to pull their bodies. The collection's own
-/// href comes back with no `address-data` and is dropped by
-/// `parse_contact_entries`, along with any malformed vCard.
+/// `addressbook-multiget` to pull their bodies. A malformed vCard is
+/// left out.
 pub async fn get_contacts(
     client: &Client,
     addressbook_url: &Url,
     credentials: &Credentials,
 ) -> CaldavResult<InBook> {
     // Two-step robust read (see module docs): enumerate the resource
-    // hrefs, then multiget the vCard bodies. The collection's own href
-    // comes back with no `address-data` and is dropped by
-    // `parse_contact_entries`.
+    // hrefs, then multiget the vCard bodies.
     let hrefs = crate::sync::list_resource_hrefs(client, addressbook_url, credentials).await?;
-    if hrefs.is_empty() {
-        return Ok(InBook::default());
-    }
-    let entries =
-        crate::sync::addressbook_multiget(client, addressbook_url, &hrefs, credentials).await?;
-    let mut contacts = parse_contact_entries(&entries, addressbook_url.as_str());
+    let told = read_cards(client, addressbook_url, hrefs, credentials).await?;
+    let mut contacts = parse_contact_entries(&told.entries, addressbook_url.as_str());
     name_members(&mut contacts);
-    let unread = untold(hrefs, &entries);
+    let unread = told.unread;
     Ok(InBook { contacts, unread })
 }
 
-/// Those of `hrefs` of which `entries` tell neither a card nor that they are gone.
-pub fn untold(mut hrefs: Vec<String>, entries: &[ResponseEntry]) -> Vec<String> {
-    let told = entries
-        .iter()
-        .filter(|it| it.address_data.is_some() || it.is_gone);
-    let told: HashSet<String> = told.map(|it| resource_of(&it.href)).collect();
-    hrefs.retain(|href| !told.contains(&resource_of(href)));
-    if !hrefs.is_empty() {
-        tracing::warn!(
-            count = hrefs.len(),
-            "the server did not tell some cards of an address book"
-        );
+/// What a server tells of cards it was asked for.
+#[derive(Debug, Default)]
+pub struct Cards {
+    /// Those it told, and those it says are gone, each by the name it was asked for.
+    pub entries: Vec<ResponseEntry>,
+    /// The names of those it told neither of.
+    pub unread: Vec<String>,
+}
+
+/// Asks for the cards `hrefs` name, as the server lists them. What it leaves out is asked for
+/// again, for as long as some of it comes.
+pub async fn read_cards(
+    client: &Client,
+    addressbook_url: &Url,
+    mut hrefs: Vec<String>,
+    credentials: &Credentials,
+) -> CaldavResult<Cards> {
+    // The book itself may be listed too.
+    let book = resource_of(addressbook_url.as_str());
+    let book = book.trim_end_matches('/');
+    hrefs.retain(|href| resource_of(href).trim_end_matches('/') != book);
+    let mut entries = Vec::new();
+    while !hrefs.is_empty() {
+        let asked = hrefs.len();
+        let told = crate::sync::addressbook_multiget(client, addressbook_url, &hrefs, credentials);
+        let told = told.await?;
+        entries.extend(take_told(&mut hrefs, told));
+        if hrefs.len() == asked {
+            tracing::warn!(
+                count = asked,
+                "the server did not tell some cards of an address book"
+            );
+            break;
+        }
     }
-    hrefs
+    let unread = hrefs;
+    Ok(Cards { entries, unread })
+}
+
+/// Takes those of `hrefs` out of which `entries` tell a card or that it is gone. Answers these
+/// entries, by the names asked for.
+fn take_told(hrefs: &mut Vec<String>, entries: Vec<ResponseEntry>) -> Vec<ResponseEntry> {
+    let mut asked: HashMap<String, String> = hrefs
+        .drain(..)
+        .map(|href| (resource_of(&href), href))
+        .collect();
+    let told = entries
+        .into_iter()
+        .filter(|it| it.address_data.is_some() || it.is_gone);
+    let told = told.filter_map(|entry| {
+        let href = asked.remove(&resource_of(&entry.href))?;
+        Some(ResponseEntry { href, ..entry })
+    });
+    let told = told.collect();
+    hrefs.extend(asked.into_values());
+    hrefs.sort_unstable();
+    told
 }
 
 /// What a server tells of an address book.
@@ -951,16 +987,19 @@ END:VCARD&#13;
         };
         let entries = [
             entry("https://x.example/book/a@b.vcf", Some("BEGIN:VCARD"), false),
+            entry("/book/unasked.vcf", Some("BEGIN:VCARD"), false),
             entry("/book/silent.vcf", None, false),
             entry("/book/gone.vcf", None, true),
         ];
-        let hrefs = ["a%40b", "silent", "gone", "100%", "missing"];
-        let hrefs = hrefs.map(|it| format!("/book/{it}.vcf")).to_vec();
-        let untold = untold(hrefs, &entries);
-        assert_eq!(
-            untold,
-            ["/book/silent.vcf", "/book/100%.vcf", "/book/missing.vcf"]
-        );
+        let names = |names: &[&str]| -> Vec<String> {
+            let names = names.iter().map(|it| format!("/book/{it}.vcf"));
+            names.collect()
+        };
+        let mut hrefs = names(&["a%40b", "silent", "gone", "100%", "missing"]);
+        let told = take_told(&mut hrefs, entries.into());
+        let told: Vec<String> = told.into_iter().map(|it| it.href).collect();
+        assert_eq!(told, names(&["a%40b", "gone"]));
+        assert_eq!(hrefs, names(&["100%", "missing", "silent"]));
     }
 
     /// Apple names the members of a group by their cards. Each has the name and the first
