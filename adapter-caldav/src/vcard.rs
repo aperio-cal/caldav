@@ -581,6 +581,13 @@ pub fn parse_vcard_photo(raw: &str) -> Option<ContactPhoto> {
     None
 }
 
+/// The properties that say what a card is, vCard 4.0's and Apple's.
+pub(crate) const KINDS: [&str; 2] = ["KIND", "X-ADDRESSBOOKSERVER-KIND"];
+
+/// A group, said with both: Apple Contacts and Nextcloud read the X- variant on 3.0, clients of
+/// vCard 4.0 `KIND`.
+pub(crate) const GROUP: &str = "KIND:group\r\nX-ADDRESSBOOKSERVER-KIND:group\r\n";
+
 /// The properties a group names its members with: vCard 4.0's and Apple's.
 pub(crate) const MEMBERS: [&str; 2] = ["MEMBER", "X-ADDRESSBOOKSERVER-MEMBER"];
 
@@ -636,6 +643,15 @@ pub(crate) fn join_member(members: &mut Vec<GroupMember>, member: GroupMember) {
         Some(known) => known.name = known.name.take().or(member.name),
         None => members.push(member),
     }
+}
+
+/// `members`, each once.
+pub(crate) fn once(members: &[GroupMember]) -> Vec<GroupMember> {
+    let mut once = Vec::with_capacity(members.len());
+    for member in members {
+        join_member(&mut once, member.clone());
+    }
+    once
 }
 
 /// `uid` without the scheme it may be written with.
@@ -788,15 +804,8 @@ pub fn build_vcard(uid: &str, contact: &NewContact) -> String {
     out.push_str("VERSION:3.0\r\n");
     out.push_str("PRODID:-//Aperio//Contacts//EN\r\n");
     out.push_str(&format!("UID:{uid}\r\n"));
-    // KIND signals "this row is a distribution list" — emit both
-    // the vCard 4.0 form (`KIND:group`) and the Apple
-    // CardDAV / vCard 3.0 form (`X-ADDRESSBOOKSERVER-KIND:group`)
-    // so a server reading either dialect picks up the group flag.
-    // Apple Contacts and Nextcloud both honour the X- variant on
-    // 3.0; vCard 4.0 clients honour `KIND`.
     if contact.members.is_some() {
-        out.push_str("KIND:group\r\n");
-        out.push_str("X-ADDRESSBOOKSERVER-KIND:group\r\n");
+        out.push_str(GROUP);
     }
     out.push_str(&properties(contact, 0));
     let photo = contact.photo.as_ref().filter(|it| !it.data.is_empty());
@@ -804,9 +813,9 @@ pub fn build_vcard(uid: &str, contact: &NewContact) -> String {
         out.push_str(&photo_line(photo, false));
     }
     // Emit both so each server kind can read its native form.
-    for member in contact.members.iter().flatten() {
+    for member in once(contact.members.as_deref().unwrap_or_default()) {
         for property in MEMBERS {
-            out.push_str(&member_property(property, member));
+            out.push_str(&member_property(property, &member));
         }
     }
     out.push_str(&rev_line());
@@ -932,8 +941,10 @@ pub(crate) fn properties(contact: &NewContact, mut group_seq: usize) -> String {
 /// Escape a vCard parameter value for use inside a property head
 /// (e.g. `MEMBER;CN=…:value`). Parameters tolerate fewer escapes
 /// than property values — semicolons, commas, and colons break the
-/// parser, double quotes wrap a value to preserve the unsafe chars.
+/// parser, double quotes wrap a value to preserve the unsafe chars. A
+/// line break would end the property, and no parameter holds one.
 fn escape_param(s: &str) -> String {
+    let s = s.replace(char::is_control, " ");
     if s.chars()
         .any(|c| c == ';' || c == ',' || c == ':' || c == '"')
     {
@@ -943,7 +954,7 @@ fn escape_param(s: &str) -> String {
         let cleaned = s.replace('"', "'");
         format!("\"{cleaned}\"")
     } else {
-        s.to_string()
+        s
     }
 }
 
@@ -1159,6 +1170,20 @@ mod tests {
 
     fn parse(body: &str) -> Contact {
         parse_vcard(body, "list-x", "id-x".into(), Some("etag-x".into())).unwrap()
+    }
+
+    /// A break in a name would end the line a group names its member with.
+    #[test]
+    fn a_member_is_told_in_one_line() {
+        let member = GroupMember {
+            name: Some("Muster GmbH\nVertrieb".into()),
+            email: "team@example.org".into(),
+            reference: None,
+        };
+        assert_eq!(
+            member_property("MEMBER", &member),
+            "MEMBER;CN=Muster GmbH Vertrieb:mailto:team@example.org\r\n"
+        );
     }
 
     /// The smallest contact the writer accepts — every labelled-channel test

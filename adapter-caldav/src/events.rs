@@ -1416,12 +1416,15 @@ fn with_apples_silent_alarm(body: String, ctx: &WriteCtx) -> String {
 /// A version read here, as a guard against a change until the write lands. A weak
 /// one (`W/"…"`) is none: no `If-Match` meets it (RFC 9110, 13.1.1), and the server
 /// would turn away every write.
-fn strong(etag: &str) -> Option<&str> {
+pub(crate) fn strong(etag: &str) -> Option<&str> {
     (!etag.starts_with("W/")).then_some(etag)
 }
 
 /// The version a write names: the one its caller saw, else the one `read` here.
-fn seen_or_read<'a>(seen: &'a Option<String>, read: &'a Option<String>) -> Option<&'a str> {
+pub(crate) fn seen_or_read<'a>(
+    seen: &'a Option<String>,
+    read: &'a Option<String>,
+) -> Option<&'a str> {
     seen.as_deref().or_else(|| read.as_deref().and_then(strong))
 }
 

@@ -38,13 +38,11 @@ use crate::card::Card;
 use crate::config::Credentials;
 use crate::created::{created_under, minted_uid, put_new, Holds};
 use crate::error::{CaldavError, CaldavResult};
-use crate::events::urlencoding;
+use crate::events::{seen_or_read, strong, urlencoding};
 use crate::http::{expect_write, SendRetrying};
 // A contact id has the same `{href}|{uid}` shape as an event id.
 use crate::mapping::decode_event_id as decode_id;
-use crate::vcard::{
-    bare_uid, build_vcard, join_member, member_key, parse_vcard, parse_vcard_photo,
-};
+use crate::vcard::{bare_uid, build_vcard, member_key, parse_vcard, parse_vcard_photo};
 use crate::xml::{parse_multistatus, ResponseEntry};
 
 const PROPFIND: &str = "PROPFIND";
@@ -186,7 +184,8 @@ fn name_members(contacts: &mut [Contact]) {
 
 /// `members` as a group is to name them. Whoever was typed and is one person in the book is
 /// named by that card: it is the only way Apple knows a member. Of several with the address it
-/// is the one of that name. `stood` are the group's own, who stay named as they are.
+/// is the one of that name. Somebody asked for twice is answered twice, so nobody takes them for
+/// missing; a card names them once. `stood` are the group's own, who stay named as they are.
 async fn known_members(
     client: &Client,
     addressbook_url: &Url,
@@ -207,7 +206,7 @@ async fn known_members(
     let mut known = Vec::with_capacity(members.len());
     for member in members {
         if !is_new(&member) {
-            join_member(&mut known, member);
+            known.push(member);
             continue;
         }
         let address = member.email.trim();
@@ -229,22 +228,24 @@ async fn known_members(
             })
         });
         let people: Vec<_> = people.collect();
-        let is_free = |it: &&GroupMember| !taken.contains(&member_key(it));
-        let free: Vec<_> = people.iter().filter(is_free).collect();
-        let mut so_called = free.iter().filter(|it| it.name == member.name);
-        let one = match (so_called.next(), so_called.next()) {
-            (Some(one), None) => Some(*one),
-            _ if free.len() == 1 => Some(free[0]),
+        // Nobody of another name while there is one of that name.
+        let so_called: Vec<_> = people.iter().filter(|it| it.name == member.name).collect();
+        let may_be = match so_called.is_empty() {
+            true => people.iter().collect(),
+            false => so_called,
+        };
+        let mut free = may_be.iter().filter(|it| !taken.contains(&member_key(it)));
+        let one = match (free.next(), free.next()) {
+            (Some(one), None) => Some(one),
+            (None, _) => may_be.first(),
             _ => None,
         };
         match one {
             Some(one) => {
                 taken.insert(member_key(one));
-                known.push(one.clone());
+                known.push((*one).clone());
             }
-            // Everybody with this address is in the group.
-            None if free.is_empty() && !people.is_empty() => {}
-            None => join_member(&mut known, member),
+            None => known.push(member),
         }
     }
     Ok(known)
@@ -360,15 +361,15 @@ pub async fn update_contact(
         let stood = parse_vcard(&body, &contact.list_id, contact.id.clone(), None)?;
         let stood = stood.members.unwrap_or_default();
         let members = known_members(client, &list_url, members, &stood, credentials).await?;
-        card.set_members(&members);
         contact.members = Some(members);
     }
+    card.set_members(contact.members.as_deref());
     let mut headers = auth_header(credentials)?;
     headers.insert(
         CONTENT_TYPE,
         HeaderValue::from_static("text/vcard; charset=utf-8"),
     );
-    if let Some(etag) = contact.etag.as_ref().or(standing.as_ref()) {
+    if let Some(etag) = seen_or_read(&contact.etag, &standing) {
         let value = HeaderValue::from_str(etag).map_err(|e| CaldavError::Config(e.to_string()))?;
         headers.insert(IF_MATCH, value);
     }
@@ -520,8 +521,8 @@ async fn put_vcard(
         CONTENT_TYPE,
         HeaderValue::from_static("text/vcard; charset=utf-8"),
     );
-    if let Some(etag) = if_match {
-        if let Ok(value) = HeaderValue::from_str(&etag) {
+    if let Some(etag) = if_match.as_deref().and_then(strong) {
+        if let Ok(value) = HeaderValue::from_str(etag) {
             headers.insert(IF_MATCH, value);
         }
     }
@@ -936,14 +937,16 @@ END:VCARD&#13;
                 "{typed:?}"
             );
         }
-        // Nobody twice, and who is left of two is the other.
+        // Of two without a name it is the one who is left, and of two lines for one person both.
         let asked = [
             named("Di", both, di),
             typed(None, both),
             typed(Some("Ada L."), "ada@example.com"),
             ada.clone(),
+            typed(Some("Di"), both),
         ];
-        let answered = [named("Di", both, di), named("Bo", both, bo), ada.clone()];
+        let (di, bo) = (named("Di", both, di), named("Bo", both, bo));
+        let answered = [di.clone(), bo, ada.clone(), ada.clone(), di];
         assert_eq!(known(&asked, &[]).await, answered);
         // Whom the group names by an address stays so, and the book is not read.
         let stood = [typed(None, "ada@example.com")];
@@ -997,6 +1000,56 @@ END:VCARD&#13;
             let members = saved.members.unwrap();
             assert_eq!(members.len(), 3 + usize::from(add.is_some()));
             assert!(members.iter().all(|it| it.reference.is_some()));
+        }
+    }
+
+    const ADA: &str = "BEGIN:VCARD\r\nVERSION:3.0\r\nUID:ADA\r\nFN:Ada\r\nEND:VCARD\r\n";
+
+    /// No `If-Match` meets a weak version (RFC 9110, 13.1.1), so a write that names one never
+    /// lands.
+    #[tokio::test]
+    async fn a_weak_version_read_here_is_not_named() {
+        let mut server = Server::new_async().await;
+        let card = server.mock("GET", "/book/a.vcf").with_body(ADA);
+        let _card = card.with_header("etag", "W/\"1\"").create_async().await;
+        let put = server.mock("PUT", "/book/a.vcf").with_status(204);
+        let put = put.match_header("if-match", mockito::Matcher::Missing);
+        let put = put.with_header("etag", "W/\"2\"").expect(2);
+        let put = put.create_async().await;
+        let url = Url::parse(&format!("{}/book/", server.url())).unwrap();
+        let (id, creds) = ("/book/a.vcf|ADA", creds(&server.url()));
+        let ada = parse_vcard(ADA, url.as_str(), id.to_owned(), None).unwrap();
+        update_contact(&client(), ada, &creds).await.unwrap();
+        delete_contact_photo(&client(), &url, id, &creds)
+            .await
+            .unwrap();
+        put.assert_async().await;
+    }
+
+    /// A contact made a group is one, and a group made a person names nobody.
+    #[tokio::test]
+    async fn a_contact_changes_its_kind() {
+        let group =
+            mockito::Matcher::Regex("KIND:group\r\n(.*\r\n)*.*MEMBER:mailto:cy@x.org".into());
+        let person = mockito::Matcher::Regex("^([^KMX\n][^\n]*\n)*$".into());
+        for (body, members, written) in [
+            (ADA, Some(vec![typed(None, "cy@x.org")]), group),
+            (GROUP, None, person),
+        ] {
+            let mut server = Server::new_async().await;
+            let card = server.mock("GET", "/book/a.vcf").with_body(body);
+            let _card = card.create_async().await;
+            let _held = book(&mut server).await;
+            let put = server.mock("PUT", "/book/a.vcf").match_body(written);
+            let put = put.with_status(204).create_async().await;
+            let url = Url::parse(&format!("{}/book/", server.url())).unwrap();
+            let id = "/book/a.vcf|A".to_owned();
+            let mut contact = parse_vcard(body, url.as_str(), id, None).unwrap();
+            contact.members = members.clone();
+            let creds = creds(&server.url());
+            let saved = update_contact(&client(), contact, &creds).await.unwrap();
+            assert_eq!(saved.members, members);
+            put.assert_async().await;
         }
     }
 

@@ -11,8 +11,8 @@ use chrono::{DateTime, Utc};
 
 use crate::error::CaldavResult;
 use crate::vcard::{
-    join_member, member_key, member_of, member_property, parse_vcard, photo_line, properties,
-    raw_components, rev_line, split_property, MEMBERS,
+    join_member, member_key, member_of, member_property, once, parse_vcard, photo_line, properties,
+    raw_components, rev_line, split_property, GROUP, KINDS, MEMBERS,
 };
 
 /// What a contact has one of. Of several lines the last is read.
@@ -46,6 +46,15 @@ struct Line {
 impl Line {
     fn is(&self, names: &[&str]) -> bool {
         names.contains(&self.name.as_str())
+    }
+
+    fn says_group(&self) -> bool {
+        self.is(&KINDS) && self.value.trim().eq_ignore_ascii_case("group")
+    }
+
+    /// The country of an address.
+    fn country(&self) -> &str {
+        raw_components(&self.value).get(6).copied().unwrap_or("")
     }
 }
 
@@ -91,6 +100,8 @@ impl Card {
         });
         // The lines of which what comes after takes the place.
         let mut goes: HashSet<usize> = over.collect();
+        let now: String = written.iter().map(|line| line.raw.as_str()).collect();
+        let now = reading(&format!("BEGIN:VCARD\r\n{now}END:VCARD\r\n"))?;
         for name in SINGLE.iter().chain(&SEVERAL) {
             let shown = self.shown(name)?;
             // A day written as words makes room for one.
@@ -98,6 +109,12 @@ impl Card {
                 goes.extend(self.lines.iter().rposition(|line| line.name == *name));
             }
             goes.extend(shown);
+        }
+        // What is cleared does not come back out of an earlier line.
+        for (at, line) in self.lines.iter().enumerate() {
+            if line.is(&SINGLE) && tells_more(&said(&self.lines, line)?, &now) {
+                goes.insert(at);
+            }
         }
 
         let mut text = String::new();
@@ -109,7 +126,13 @@ impl Card {
                 let line = &self.lines[*at];
                 text.push_str(written);
                 if told.insert(&line.group) {
-                    companions(&self.lines, line).for_each(|it| text.push_str(&it.raw));
+                    // Another country has another form of address.
+                    let is_there = lines(written)
+                        .iter()
+                        .any(|it| it.country() == line.country());
+                    companions(&self.lines, line)
+                        .filter(|it| is_there || !it.is(&["X-ABADR"]))
+                        .for_each(|it| text.push_str(&it.raw));
                 }
             }
         };
@@ -178,7 +201,7 @@ impl Card {
         says: &Contact,
         taken: &HashSet<usize>,
     ) -> CaldavResult<Option<(usize, String)>> {
-        if !line.is(&["EMAIL", "TEL", "URL"]) {
+        if !line.is(&SEVERAL) {
             return Ok(None);
         }
         for at in self.shown(&line.name)? {
@@ -188,8 +211,12 @@ impl Card {
             if taken.contains(&at) || head.contains("VALUE=") || head.contains("ENCODING=") {
                 continue;
             }
+            let value = match line.is(&["ADR"]) {
+                true => with_street(line, old)?,
+                false => line.value.clone(),
+            };
             let over = Line {
-                raw: format!("{}:{}\r\n", old.head, line.value),
+                raw: format!("{}:{value}\r\n", old.head),
                 ..old.clone()
             };
             if said(&self.lines, &over)? == *says {
@@ -212,8 +239,21 @@ impl Card {
         Ok(*says == nothing()? && self.shown(&line.name)?.is_empty())
     }
 
-    /// Has the group name `members` and nobody else.
-    pub fn set_members(&mut self, members: &[GroupMember]) {
+    /// Has the card be a group that names `members` and nobody else, or be none.
+    pub fn set_members(&mut self, members: Option<&[GroupMember]>) {
+        let was_group = self.lines.iter().any(Line::says_group);
+        let Some(members) = members else {
+            if was_group {
+                self.lines
+                    .retain(|line| !line.says_group() && !line.is(&MEMBERS));
+            }
+            return;
+        };
+        if !was_group {
+            self.lines.retain(|line| !line.is(&KINDS));
+            self.lines.extend(lines(GROUP));
+        }
+        let members = once(members);
         let used = MEMBERS.iter().filter(|name| self.has(name));
         let used: Vec<&str> = used.copied().collect();
         let names = if used.is_empty() { &MEMBERS[..] } else { &used };
@@ -360,6 +400,46 @@ fn reading(raw: &str) -> CaldavResult<Contact> {
         updated_at: DateTime::<Utc>::UNIX_EPOCH,
         ..read
     })
+}
+
+/// Whether `says` tells something of which there is nothing `now`.
+fn tells_more(says: &Contact, now: &Contact) -> bool {
+    let texts = |it: &Contact| {
+        [
+            it.given_name.is_some(),
+            it.family_name.is_some(),
+            it.name_prefix.is_some(),
+            it.name_suffix.is_some(),
+            it.organization.is_some(),
+            it.department.is_some(),
+            it.job_title.is_some(),
+            it.notes.is_some(),
+            it.birthday.is_some(),
+            it.anniversary.is_some(),
+        ]
+    };
+    let both = texts(says).into_iter().zip(texts(now));
+    both.into_iter().any(|(says, is)| says && !is)
+}
+
+/// The address of `line`, its street written over the three parts it has in `old`, where it is
+/// the same.
+fn with_street(line: &Line, old: &Line) -> CaldavResult<String> {
+    let street = |line: &Line| -> CaldavResult<Option<String>> {
+        let bare = Line {
+            group: None,
+            ..line.clone()
+        };
+        let said = said(&[], &bare)?;
+        Ok(said.addresses.into_iter().next().and_then(|it| it.street))
+    };
+    let before = raw_components(&old.value);
+    if before.len() < 3 || street(line)? != street(old)? {
+        return Ok(line.value.clone());
+    }
+    let now = raw_components(&line.value);
+    let parts: Vec<&str> = before[..3].iter().chain(&now[3..]).copied().collect();
+    Ok(parts.join(";"))
 }
 
 /// The line as it is written over `old`: with the middle names, and the units below a
@@ -531,6 +611,51 @@ mod tests {
         assert_eq!(as_strs(&changed), (vec!["item1.EMAIL:a@x.org"], vec![]));
     }
 
+    /// An address keeps what Apple says about it, and the parts of its street.
+    #[test]
+    fn a_corrected_address_keeps_its_words() {
+        let card = "BEGIN:VCARD\r\nFN:Ada\r\n\
+            item2.ADR;type=pref:12;;Seestr. 1;Ulm;;89073;Germany\r\n\
+            item2.X-ABLabel:Ferienhaus\r\nitem2.X-ABADR:de\r\nEND:VCARD\r\n";
+        let old = vec!["item2.ADR;type=pref:12;;Seestr. 1;Ulm;;89073;Germany"];
+        let changed = edited(card, |it| {
+            it.addresses[0].postal_code = Some("89075".into())
+        });
+        let come = vec!["item2.ADR;type=pref:12;;Seestr. 1;Ulm;;89075;Germany"];
+        assert_eq!(as_strs(&changed), (old.clone(), come));
+        let changed = edited(card, |it| it.addresses[0].street = Some("Seestr. 2".into()));
+        let come = vec!["item2.ADR;type=pref:;;Seestr. 2;Ulm;;89073;Germany"];
+        assert_eq!(as_strs(&changed), (old.clone(), come));
+        // Another country has another form of address.
+        let changed = edited(card, |it| it.addresses[0].country = Some("France".into()));
+        let come = vec!["item2.ADR;type=pref:12;;Seestr. 1;Ulm;;89073;France"];
+        let gone = vec![old[0], "item2.X-ABADR:de"];
+        assert_eq!(as_strs(&changed), (gone, come));
+        // Another label is another line.
+        let changed = edited(card, |it| it.addresses[0].label = Some("work".into()));
+        assert_eq!(
+            changed.1,
+            ["ADR;TYPE=work:;;12\\nSeestr. 1;Ulm;;89073;Germany"]
+        );
+    }
+
+    /// Of several lines the last is shown, and with it all goes that is cleared.
+    #[test]
+    fn what_is_cleared_does_not_come_back() {
+        let card = "BEGIN:VCARD\r\nFN:Ada\r\nORG:A;Engines\r\nORG:B\r\nTITLE:Lady\r\n\
+            TITLE:Countess\r\nNOTE:one\r\nNOTE:two\r\nEND:VCARD\r\n";
+        let changed = edited(card, |it| it.notes = None);
+        // The one line that is left says what both did.
+        let gone = vec!["ORG:B", "NOTE:one", "NOTE:two"];
+        assert_eq!(as_strs(&changed), (gone, vec!["ORG:B;Engines"]));
+        let changed = edited(card, |it| {
+            it.department = None;
+            it.job_title = None;
+        });
+        let gone = vec!["ORG:A;Engines", "TITLE:Lady", "TITLE:Countess"];
+        assert_eq!(as_strs(&changed), (gone, vec![]));
+    }
+
     /// Of several the order is the contact's, and none is written twice.
     #[test]
     fn lines_follow_the_order_of_the_contact() {
@@ -584,7 +709,7 @@ mod tests {
 
     fn members_after(card: &str, members: &[GroupMember]) -> Vec<String> {
         let mut card = Card::read(card).unwrap();
-        card.set_members(members);
+        card.set_members(Some(members));
         let text = card.text();
         let lines = text.lines().filter(|line| line.contains("MEMBER"));
         lines.map(Into::into).collect()
@@ -620,6 +745,10 @@ mod tests {
         let fourth = format!("{named}=Dee:urn:uuid:AB-4");
         assert_eq!(changed, [of(1), &cyrus, &fourth]);
 
+        // Whoever is asked for twice is in it once.
+        let twice = members_after(TEAM, &[bo.clone(), dee.clone(), dee.clone()]);
+        assert_eq!(twice, [of(1), &fourth]);
+
         // A group without any is told with both properties.
         let empty = members_after(TEAM, &[]);
         assert!(empty.is_empty());
@@ -627,6 +756,33 @@ mod tests {
         let named = members_after(bare, &[dee]);
         let both = ["MEMBER", "X-ADDRESSBOOKSERVER-MEMBER"];
         assert_eq!(named, both.map(|it| format!("{it};CN=Dee:urn:uuid:AB-4")));
+    }
+
+    #[test]
+    fn a_person_becomes_a_group_and_a_group_a_person() {
+        let members = |text: &str| reading(text).unwrap().members;
+        let bo = GroupMember {
+            name: Some("Bo".into()),
+            email: "bo@example.com".into(),
+            reference: None,
+        };
+        for person in [ADA.to_owned(), ADA.replace("UID", "KIND:individual\r\nUID")] {
+            let mut card = Card::read(&person).unwrap();
+            card.set_members(None);
+            assert_eq!(card.text(), person);
+            card.set_members(Some(std::slice::from_ref(&bo)));
+            let text = card.text();
+            assert_eq!(members(&text), Some(vec![bo.clone()]), "{text}");
+            assert!(!text.contains("individual"), "{text}");
+            card.set_members(None);
+            assert_eq!(members(&card.text()), None);
+            assert!(!card.text().contains("MEMBER"), "{}", card.text());
+        }
+        // A kind in words Aperio does not know is none of its business.
+        let office = ADA.replace("UID", "KIND:org\r\nUID");
+        let mut card = Card::read(&office).unwrap();
+        card.set_members(None);
+        assert_eq!(card.text(), office);
     }
 
     #[test]
