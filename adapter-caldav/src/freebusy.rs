@@ -15,13 +15,13 @@
 //!
 //! We map each response back to the requested address (by the
 //! `<C:recipient>` href) and parse the `FREEBUSY` periods into
-//! [`FreeBusySlot`]s. A recipient the server couldn't resolve (or
-//! returned `FBTYPE=FREE` for) simply yields an empty slot list —
-//! "availability unknown" — rather than failing the whole query.
+//! [`FreeBusySlot`]s. Of a recipient the server couldn't resolve, or
+//! gives no calendar of, nothing is known; that does not fail the whole
+//! query.
 //!
 //! Servers without an outbox never reach this module: the caller checks
 //! [`crate::discovery::Discovery::schedule_outbox_url`] first and
-//! degrades to empty.
+//! answers that nothing is known ([`unknown`]).
 
 use cal_core::{DateRange, FreeBusy, FreeBusySlot};
 use chrono::{DateTime, Duration, NaiveDateTime, Utc};
@@ -44,9 +44,9 @@ use crate::xml::local_name_eq;
 /// Query the free/busy schedule of `emails` over `range` by POSTing an
 /// iTIP VFREEBUSY request to the principal's `schedule-outbox`.
 ///
-/// Returns one [`FreeBusy`] per requested address, in request order. A
-/// recipient the server can't resolve degrades to an empty slot list
-/// rather than failing the whole call.
+/// Returns one [`FreeBusy`] per requested address, in request order. Of a
+/// recipient the server can't resolve nothing is known, which does not
+/// fail the whole call.
 pub async fn query_free_busy(
     client: &Client,
     outbox_url: &Url,
@@ -90,18 +90,17 @@ pub async fn query_free_busy(
         return Err(crate::http::read_failure(response).await);
     }
     let text = response.text().await?;
-    Ok(map_schedule_response(&text, emails))
+    map_schedule_response(&text, emails)
 }
 
-/// One [`FreeBusy`] per address with no slots — "availability unknown".
-/// Used by the caller when there's no outbox / organizer, and here as
-/// the fall-through for a recipient the server didn't answer for.
+/// One [`FreeBusy`] per address of which nothing is known, for a server
+/// without an outbox or an address to ask from.
 pub fn unknown(emails: &[&str]) -> Vec<FreeBusy> {
     emails
         .iter()
         .map(|email| FreeBusy {
             email: (*email).to_string(),
-            slots: Vec::new(),
+            slots: None,
         })
         .collect()
 }
@@ -137,43 +136,68 @@ fn build_freebusy_request(
 
 /// Pair every requested address with the busy slots the server returned
 /// for it, matching by normalized recipient email. Order follows the
-/// request; an address with no matching response gets an empty list.
-fn map_schedule_response(body: &str, emails: &[&str]) -> Vec<FreeBusy> {
-    let responses = parse_schedule_response(body).unwrap_or_default();
-    emails
+/// request; nothing is known of an address with no matching response.
+fn map_schedule_response(body: &str, emails: &[&str]) -> CaldavResult<Vec<FreeBusy>> {
+    let recipients = parse_schedule_response(body)?;
+    let slots = |email: &str| {
+        let email = normalize_email(email);
+        let mut recipients = recipients.iter();
+        recipients
+            .find(|it| normalize_email(&it.address) == email)?
+            .slots()
+    };
+    Ok(emails
         .iter()
-        .map(|email| {
-            let want = normalize_email(email);
-            let slots = responses
-                .iter()
-                .find(|(recipient, _)| normalize_email(recipient) == want)
-                .map(|(_, caldata)| parse_freebusy_periods(caldata))
-                .unwrap_or_default();
-            FreeBusy {
-                email: (*email).to_string(),
-                slots,
-            }
+        .map(|email| FreeBusy {
+            email: (*email).to_string(),
+            slots: slots(email),
         })
-        .collect()
+        .collect())
 }
 
-/// Walk a `<C:schedule-response>` document and return one
-/// `(recipient, calendar_data)` pair per `<C:response>` block. The
-/// recipient is the `<C:recipient><D:href>` text; the calendar-data is
-/// the inline VFREEBUSY (appended across chunks/CDATA the way the
-/// multistatus parser handles `calendar-data`).
-fn parse_schedule_response(body: &str) -> CaldavResult<Vec<(String, String)>> {
+/// What the server answered for one recipient: a `<C:response>` block.
+#[derive(Default)]
+struct Recipient {
+    /// `<C:recipient><D:href>`.
+    address: String,
+    /// `<C:request-status>`, as `2.0;Success`.
+    status: String,
+    /// The inline VFREEBUSY.
+    calendar: String,
+}
+
+impl Recipient {
+    /// When they are busy; `None` where the server could not tell. It says so with its status
+    /// (`3.7;Invalid calendar user`, `5.1;Service unavailable`) and then gives no VFREEBUSY.
+    fn slots(&self) -> Option<Vec<FreeBusySlot>> {
+        let status = self.status.trim();
+        let went_well = status.is_empty() || status.starts_with('2');
+        let calendar = self.calendar.to_ascii_uppercase();
+        if !went_well || !calendar.contains("BEGIN:VFREEBUSY") {
+            return None;
+        }
+        let (busy, is_read) = parse_freebusy_periods(&self.calendar);
+        // One busy time is known, whatever else cannot be read.
+        (is_read || !busy.is_empty()).then_some(busy)
+    }
+}
+
+/// Walk a `<C:schedule-response>` document and return one [`Recipient`]
+/// per `<C:response>` block that names one. Its calendar is appended
+/// across chunks/CDATA the way the multistatus parser handles
+/// `calendar-data`.
+fn parse_schedule_response(body: &str) -> CaldavResult<Vec<Recipient>> {
     let mut reader = Reader::from_str(body);
     reader.config_mut().trim_text(false);
     let mut buf = Vec::new();
-    let mut out: Vec<(String, String)> = Vec::new();
+    let mut out: Vec<Recipient> = Vec::new();
 
     let mut in_response = false;
     let mut in_recipient = false;
     let mut capture_recipient = false;
+    let mut capture_status = false;
     let mut capture_caldata = false;
-    let mut cur_recipient = String::new();
-    let mut cur_caldata = String::new();
+    let mut cur = Recipient::default();
 
     loop {
         match reader.read_event_into(&mut buf) {
@@ -181,12 +205,13 @@ fn parse_schedule_response(body: &str) -> CaldavResult<Vec<(String, String)>> {
                 let name = e.name();
                 if local_name_eq(name, b"response") {
                     in_response = true;
-                    cur_recipient.clear();
-                    cur_caldata.clear();
+                    cur = Recipient::default();
                 } else if in_response && local_name_eq(name, b"recipient") {
                     in_recipient = true;
                 } else if in_recipient && local_name_eq(name, b"href") {
                     capture_recipient = true;
+                } else if in_response && local_name_eq(name, b"request-status") {
+                    capture_status = true;
                 } else if in_response && local_name_eq(name, b"calendar-data") {
                     capture_caldata = true;
                 }
@@ -194,35 +219,38 @@ fn parse_schedule_response(body: &str) -> CaldavResult<Vec<(String, String)>> {
             Ok(Event::End(e)) => {
                 let name = e.name();
                 if local_name_eq(name, b"response") {
-                    if !cur_recipient.trim().is_empty() {
-                        out.push((cur_recipient.trim().to_string(), cur_caldata.clone()));
+                    if !cur.address.trim().is_empty() {
+                        out.push(std::mem::take(&mut cur));
                     }
                     in_response = false;
                     in_recipient = false;
                     capture_recipient = false;
+                    capture_status = false;
                     capture_caldata = false;
                 } else if local_name_eq(name, b"recipient") {
                     in_recipient = false;
                 } else if local_name_eq(name, b"href") {
                     capture_recipient = false;
+                } else if local_name_eq(name, b"request-status") {
+                    capture_status = false;
                 } else if local_name_eq(name, b"calendar-data") {
                     capture_caldata = false;
                 }
             }
             Ok(Event::Text(t)) => {
-                if capture_recipient {
-                    if let Ok(s) = t.unescape() {
-                        cur_recipient.push_str(&s);
-                    }
-                } else if capture_caldata {
-                    if let Ok(s) = t.unescape() {
-                        cur_caldata.push_str(&s);
-                    }
+                let target = match (capture_recipient, capture_status, capture_caldata) {
+                    (true, ..) => Some(&mut cur.address),
+                    (_, true, _) => Some(&mut cur.status),
+                    (.., true) => Some(&mut cur.calendar),
+                    _ => None,
+                };
+                if let (Some(target), Ok(s)) = (target, t.unescape()) {
+                    target.push_str(&s);
                 }
             }
             Ok(Event::CData(t)) if capture_caldata => {
                 if let Ok(s) = std::str::from_utf8(t.as_ref()) {
-                    cur_caldata.push_str(s);
+                    cur.calendar.push_str(s);
                 }
             }
             Ok(Event::Eof) => break,
@@ -237,10 +265,11 @@ fn parse_schedule_response(body: &str) -> CaldavResult<Vec<(String, String)>> {
 /// Parse every busy period out of a VFREEBUSY body. Reads each
 /// `FREEBUSY` property (after unfolding iCalendar line continuations),
 /// skipping any tagged `FBTYPE=FREE`, and splits its comma-separated
-/// `start/end` periods into [`FreeBusySlot`]s.
-fn parse_freebusy_periods(ical: &str) -> Vec<FreeBusySlot> {
+/// `start/end` periods into [`FreeBusySlot`]s. The other half says whether every
+/// one could be read.
+fn parse_freebusy_periods(ical: &str) -> (Vec<FreeBusySlot>, bool) {
     let unfolded = unfold_ical(ical);
-    let mut slots = Vec::new();
+    let (mut slots, mut is_read) = (Vec::new(), true);
     for line in unfolded.lines() {
         let line = line.trim();
         let Some(colon) = line.find(':') else {
@@ -262,12 +291,15 @@ fn parse_freebusy_periods(ical: &str) -> Vec<FreeBusySlot> {
             continue;
         }
         for period in value.split(',') {
-            if let Some(slot) = parse_period(period.trim()) {
-                slots.push(slot);
+            match parse_period(period.trim()) {
+                // One without a length keeps nobody busy.
+                Some(slot) if slot.start == slot.end => {}
+                Some(slot) => slots.push(slot),
+                None => is_read = false,
             }
         }
     }
-    slots
+    (slots, is_read)
 }
 
 /// Parse one `start/end` period. The second half is either a UTC
@@ -276,12 +308,13 @@ fn parse_period(s: &str) -> Option<FreeBusySlot> {
     let (start_s, end_s) = s.split_once('/')?;
     let start = parse_ical_utc(start_s.trim())?;
     let end_s = end_s.trim();
-    let end = if end_s.starts_with('P') || end_s.starts_with('p') {
-        start + parse_iso_duration(end_s)?
+    let duration = end_s.strip_prefix('+').unwrap_or(end_s);
+    let end = if duration.starts_with(['P', 'p']) {
+        start + parse_iso_duration(duration)?
     } else {
         parse_ical_utc(end_s)?
     };
-    (end > start).then_some(FreeBusySlot { start, end })
+    (end >= start).then_some(FreeBusySlot { start, end })
 }
 
 /// Parse an iCalendar UTC datetime (`YYYYMMDDTHHMMSSZ`), tolerating a
@@ -334,12 +367,8 @@ fn parse_iso_duration(s: &str) -> Option<Duration> {
 /// Lower-case, `mailto:`-stripped form of an address for matching a
 /// request address against a response recipient.
 fn normalize_email(s: &str) -> String {
-    let s = s.trim();
-    let s = s
-        .strip_prefix("mailto:")
-        .or_else(|| s.strip_prefix("MAILTO:"))
-        .unwrap_or(s);
-    s.trim().to_ascii_lowercase()
+    let s = s.trim().to_ascii_lowercase();
+    s.strip_prefix("mailto:").unwrap_or(&s).trim().to_string()
 }
 
 /// Ensure an address carries the `mailto:` scheme iTIP requires.
@@ -420,27 +449,79 @@ END:VCALENDAR
     <C:request-status>3.7;Invalid calendar user</C:request-status>
   </C:response>
 </C:schedule-response>"#;
-        let fb = map_schedule_response(body, &["bob@example.com", "ghost@example.com"]);
+        let asked = ["bob@example.com", "ghost@example.com"];
+        let fb = map_schedule_response(body, &asked).unwrap();
         assert_eq!(fb.len(), 2);
         // Bob: two BUSY periods kept, the FREE one dropped.
         assert_eq!(fb[0].email, "bob@example.com");
-        assert_eq!(fb[0].slots.len(), 2);
+        let busy = fb[0].slots.as_ref().unwrap();
+        assert_eq!(busy.len(), 2);
         assert_eq!(
-            fb[0].slots[0].start,
+            busy[0].start,
             "2026-06-01T09:00:00Z".parse::<DateTime<Utc>>().unwrap()
         );
         assert_eq!(
-            fb[0].slots[0].end,
+            busy[0].end,
             "2026-06-01T10:00:00Z".parse::<DateTime<Utc>>().unwrap()
         );
         assert_eq!(
-            fb[0].slots[1].start,
+            busy[1].start,
             "2026-06-01T14:00:00Z".parse::<DateTime<Utc>>().unwrap()
         );
-        // Ghost: server couldn't resolve it → no calendar-data → empty,
-        // but still present and labelled.
+        // Ghost: server couldn't resolve it → no calendar-data → nothing is known of
+        // it, but still present and labelled.
         assert_eq!(fb[1].email, "ghost@example.com");
-        assert!(fb[1].slots.is_empty());
+        assert_eq!(fb[1].slots, None);
+    }
+
+    /// Free is only who the server gives a calendar of with nothing busy in it.
+    #[test]
+    fn whoever_the_server_cannot_tell_of_is_not_free() {
+        let free = "BEGIN:VCALENDAR\nBEGIN:VFREEBUSY\nUID:x\nEND:VFREEBUSY\nEND:VCALENDAR";
+        let answer = |inside: &str| {
+            format!(
+                "<C:schedule-response xmlns:D='DAV:' xmlns:C='urn:ietf:params:xml:ns:caldav'>\
+                 <C:response><C:recipient><D:href>MailTo:Bob@example.com</D:href></C:recipient>\
+                 {inside}</C:response></C:schedule-response>"
+            )
+        };
+        let busy = |periods: &str| {
+            free.replace(
+                "END:VFREEBUSY",
+                &format!("FREEBUSY:{periods}\nEND:VFREEBUSY"),
+            )
+        };
+        let one = || {
+            Some(vec![FreeBusySlot {
+                start: "2026-06-01T09:00:00Z".parse().unwrap(),
+                end: "2026-06-01T10:00:00Z".parse().unwrap(),
+            }])
+        };
+        let status = |status: &str| format!("<C:request-status>{status}</C:request-status>");
+        let calendar = |ical: &str| format!("<C:calendar-data>{ical}</C:calendar-data>");
+        for (inside, slots) in [
+            (status("2.0;Success") + &calendar(free), Some(Vec::new())),
+            (calendar(free), Some(Vec::new())),
+            (status("2.0;Success"), None),
+            (status("2.0;Success") + &calendar(""), None),
+            (calendar(&busy("20260601T090000Z/+PT1H")), one()),
+            (calendar(&busy("gibberish,20260601T090000Z/PT1H")), one()),
+            (calendar(&busy("gibberish")), None),
+            (calendar(&busy("20260601T100000Z/20260601T090000Z")), None),
+            (calendar(&busy("20260601T090000Z/PT0S")), Some(Vec::new())),
+            (status("3.7;Invalid calendar user"), None),
+            (status("3.8;No authority"), None),
+            (status("5.1;Service unavailable") + &calendar(free), None),
+            (String::new(), None),
+        ] {
+            let read = map_schedule_response(&answer(&inside), &["bob@example.com"]);
+            assert_eq!(read.unwrap()[0].slots, slots, "{inside}");
+        }
+        let other = answer(&calendar(free));
+        let read = map_schedule_response(&other, &["eve@example.com"]).unwrap();
+        assert_eq!(read[0].slots, None);
+        // An answer that cannot be read is none about anybody.
+        assert!(map_schedule_response("<C:a></C:b>", &["bob@example.com"]).is_err());
     }
 
     #[test]
@@ -454,14 +535,14 @@ END:VFREEBUSY</C:calendar-data>
   </C:response>
 </C:schedule-response>"#;
         // Request uses the bare lower-case form; still matches.
-        let fb = map_schedule_response(body, &["bob@example.com"]);
-        assert_eq!(fb[0].slots.len(), 1);
+        let fb = map_schedule_response(body, &["bob@example.com"]).unwrap();
+        assert_eq!(fb[0].slots.as_ref().map(Vec::len), Some(1));
     }
 
     #[test]
     fn period_with_duration_end_resolves() {
         // A FREEBUSY value whose period uses the start/DURATION form.
-        let slots = parse_freebusy_periods(
+        let (slots, _) = parse_freebusy_periods(
             "BEGIN:VFREEBUSY\nFREEBUSY:20260601T090000Z/PT1H30M\nEND:VFREEBUSY",
         );
         assert_eq!(slots.len(), 1);
@@ -473,7 +554,7 @@ END:VFREEBUSY</C:calendar-data>
 
     #[test]
     fn no_freebusy_lines_yields_no_slots() {
-        let slots = parse_freebusy_periods(
+        let (slots, _) = parse_freebusy_periods(
             "BEGIN:VFREEBUSY\nUID:x\nDTSTART:20260601T000000Z\nEND:VFREEBUSY",
         );
         assert!(slots.is_empty());
@@ -484,7 +565,6 @@ END:VFREEBUSY</C:calendar-data>
         let fb = unknown(&["a@example.com", "b@example.com"]);
         assert_eq!(fb.len(), 2);
         assert_eq!(fb[0].email, "a@example.com");
-        assert!(fb[0].slots.is_empty());
-        assert!(fb[1].slots.is_empty());
+        assert!(fb.iter().all(|it| it.slots.is_none()));
     }
 }
