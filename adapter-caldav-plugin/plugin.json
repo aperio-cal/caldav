@@ -20,7 +20,9 @@
   },
   "reminders": {
     "after_start": true,
-    "before_end": true
+    "before_end": true,
+    "fixed_time": true,
+    "email": true
   },
   "recurrence": {
     "takes_changed_occurrences": true

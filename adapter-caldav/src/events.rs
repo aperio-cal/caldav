@@ -2976,10 +2976,10 @@ END:VCALENDAR</c:calendar-data>
             end: Utc.with_ymd_and_hms(2026, 6, 1, 7, 30, 0).unwrap(),
             tzid: Some("Europe/Berlin".into()),
             end_tzid: Some("Europe/Berlin".into()),
-            recurrence: Some(EventRecurrence {
-                rrule: "FREQ=WEEKLY".into(),
-                exceptions: vec![Utc.with_ymd_and_hms(2026, 6, 8, 7, 0, 0).unwrap()],
-            }),
+            recurrence: Some(EventRecurrence::new(
+                "FREQ=WEEKLY".into(),
+                vec![Utc.with_ymd_and_hms(2026, 6, 8, 7, 0, 0).unwrap()],
+            )),
             changed_occurrences: rows,
             ..sample_new_event()
         }
@@ -5842,10 +5842,10 @@ DTEND:20260817T103000Z\r\nSUMMARY:Moved tail\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
             start: Utc.with_ymd_and_hms(2026, 8, 3, 9, 0, 0).unwrap(),
             end: Utc.with_ymd_and_hms(2026, 8, 3, 9, 30, 0).unwrap(),
             all_day: false,
-            recurrence: Some(EventRecurrence {
-                rrule: "FREQ=WEEKLY;BYDAY=MO;UNTIL=20260810T085959Z".into(),
-                exceptions: Vec::new(),
-            }),
+            recurrence: Some(EventRecurrence::new(
+                "FREQ=WEEKLY;BYDAY=MO;UNTIL=20260810T085959Z".into(),
+                Vec::new(),
+            )),
             tzid: None,
             end_tzid: None,
             color_label: None,
@@ -6780,10 +6780,10 @@ END:VCALENDAR\r\n";
     fn berlin_as_the_rule_says(master: &mut Event) {
         master.start = Utc.with_ymd_and_hms(2026, 11, 1, 23, 30, 0).unwrap();
         master.end = master.start + chrono::Duration::minutes(30);
-        master.recurrence = Some(EventRecurrence {
-            rrule: "FREQ=WEEKLY;BYDAY=MO".into(),
-            exceptions: vec![Utc.with_ymd_and_hms(2026, 11, 15, 23, 30, 0).unwrap()],
-        });
+        master.recurrence = Some(EventRecurrence::new(
+            "FREQ=WEEKLY;BYDAY=MO".into(),
+            vec![Utc.with_ymd_and_hms(2026, 11, 15, 23, 30, 0).unwrap()],
+        ));
         master.tzid = Some("Europe/Berlin".into());
         master.end_tzid = master.tzid.clone();
         master.occurrence_shift_minutes = Some(-1380);
@@ -6876,10 +6876,10 @@ END:VCALENDAR\r\n";
     #[tokio::test]
     async fn a_zone_change_as_they_fall_now_moves_only_the_slots_that_move() {
         let sent = sent_after(LOST_ZONE_BODY, |master| {
-            master.recurrence = Some(EventRecurrence {
-                rrule: "FREQ=WEEKLY;BYDAY=TU".into(),
-                exceptions: vec![Utc.with_ymd_and_hms(2026, 11, 16, 23, 30, 0).unwrap()],
-            });
+            master.recurrence = Some(EventRecurrence::new(
+                "FREQ=WEEKLY;BYDAY=TU".into(),
+                vec![Utc.with_ymd_and_hms(2026, 11, 16, 23, 30, 0).unwrap()],
+            ));
             master.tzid = Some("Europe/Berlin".into());
             master.end_tzid = master.tzid.clone();
             master.occurrence_shift_minutes = Some(60);
@@ -6936,10 +6936,10 @@ END:VCALENDAR\r\n";
         let sent = sent_after(SERIES_BODY, |master| {
             master.start = Utc.with_ymd_and_hms(2026, 6, 8, 13, 0, 0).unwrap();
             master.end = master.start + chrono::Duration::minutes(30);
-            master.recurrence = Some(EventRecurrence {
-                rrule: "FREQ=WEEKLY;BYDAY=MO".into(),
-                exceptions: Vec::new(),
-            });
+            master.recurrence = Some(EventRecurrence::new(
+                "FREQ=WEEKLY;BYDAY=MO".into(),
+                Vec::new(),
+            ));
             master.tzid = Some("America/New_York".into());
             master.end_tzid = master.tzid.clone();
             master.occurrence_shift_minutes = Some(0);
@@ -7031,10 +7031,10 @@ END:VCALENDAR\r\n";
         let mut master = series_master(BODY, &cal_url);
         master.start = Utc.with_ymd_and_hms(2026, 11, 1, 23, 30, 0).unwrap();
         master.end = master.start + chrono::Duration::minutes(30);
-        master.recurrence = Some(EventRecurrence {
-            rrule: "FREQ=WEEKLY;BYDAY=MO".into(),
-            exceptions: Vec::new(),
-        });
+        master.recurrence = Some(EventRecurrence::new(
+            "FREQ=WEEKLY;BYDAY=MO".into(),
+            Vec::new(),
+        ));
         master.tzid = Some("Europe/Berlin".into());
         master.end_tzid = master.tzid.clone();
         master.occurrence_shift_minutes = Some(-1380);

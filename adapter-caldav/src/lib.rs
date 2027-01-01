@@ -1385,9 +1385,7 @@ impl CalendarFeature for CaldavAdapter {
         // principal's schedule-outbox. Needs both the outbox URL and a
         // usable ORGANIZER address (the user's calendar-user-address).
         // Discovery is cached. A server without an outbox knows of nobody's
-        // time ("availability unknown", empty slots per address); one that
-        // could not be asked says so (decision 270): an empty answer reads as
-        // every attendee free.
+        // time; one that could not be asked says so (decision 270).
         let discovery = self.discovery_with_scheduling().await?;
         let (Some(outbox), Some(organizer)) = (
             discovery.schedule_outbox_url,

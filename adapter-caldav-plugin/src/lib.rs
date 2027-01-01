@@ -839,6 +839,10 @@ mod tests {
         let manifest = manifest();
         assert!(manifest.reminders.after_start);
         assert!(manifest.reminders.before_end);
+        assert!(manifest.reminders.fixed_time && manifest.reminders.email);
+        // A VTODO is written without alarms: Aperio keeps those itself.
+        let none = plugin_sdk::cal_core::ReminderCapabilities::none();
+        assert_eq!(manifest.tasks.reminders, none);
         assert!(manifest.recurrence.takes_changed_occurrences);
     }
 
