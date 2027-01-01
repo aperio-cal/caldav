@@ -27,7 +27,8 @@
 //!  - `KIND` / `X-ADDRESSBOOKSERVER-KIND` → group flag.
 //!  - `MEMBER` / `X-ADDRESSBOOKSERVER-MEMBER` → the
 //!    distribution-list member list, both vCard 4.0 spec form and
-//!    Apple CardDAV variant.
+//!    Apple CardDAV variant. A member is an address (`mailto:`) or, as
+//!    Apple does it, the UID of a card.
 //!  - `PHOTO`: inline base64 bodies in both the vCard
 //!    3.0 (`PHOTO;ENCODING=b;TYPE=JPEG:<b64>`) and vCard 4.0
 //!    (`PHOTO:data:image/jpeg;base64,<b64>`) shapes. URI-only
@@ -36,13 +37,9 @@
 //!    for them — Aperio doesn't fetch remote-URL avatars on the
 //!    user's behalf.
 //!
-//! Not covered (intentionally; can grow when a real use-case shows up):
-//!
-//!  - Logo / sound binary blobs.
-//!  - Categories, other X-* extensions.
-//!  - Property parameters beyond `TYPE`, `CN`, `ENCODING`, `VALUE`
-//!    — we round-trip the value without trying to preserve
-//!    `LANGUAGE`, `LABEL`, etc.
+//! Not read: logos and sounds, categories, other X-* extensions, and
+//! parameters beyond `TYPE`, `CN`, `ENCODING`, `VALUE`. An edit leaves
+//! them in the card as they are ([`crate::card`]).
 //!
 //! Tolerance: line folding (continuation lines starting with space
 //! / tab) and the three vCard escape sequences (`\\`, `\,`, `\;`,
@@ -101,7 +98,6 @@ pub fn parse_vcard(
     // extended into the street line so the cal-core model stays
     // one-string-per-field. Multiple ADR properties become
     // multiple `ContactAddress` entries.
-    let mut addresses: Vec<cal_core::ContactAddress> = Vec::new();
     // Labelled channels are collected WITH the group they belong to, because
     // Apple's custom label rides a separate property that can appear after the
     // one it labels (`item1.TEL:…` … `item1.X-ABLabel:Ferienhaus`). Resolved
@@ -110,6 +106,7 @@ pub fn parse_vcard(
     let mut pending_emails: Vec<(Option<String>, cal_core::ContactValue)> = Vec::new();
     let mut pending_phones: Vec<(Option<String>, cal_core::ContactValue)> = Vec::new();
     let mut pending_urls: Vec<(Option<String>, cal_core::ContactValue)> = Vec::new();
+    let mut pending_addresses: Vec<(Option<String>, cal_core::ContactAddress)> = Vec::new();
     let mut anniversary: Option<NaiveDate> = None;
     let mut job_title: Option<String> = None;
     let mut department: Option<String> = None;
@@ -242,13 +239,12 @@ pub fn parse_vcard(
                     job_title = Some(t);
                 }
             }
-            "BDAY" => {
-                birthday = parse_bday(value);
-            }
+            // A line that says nothing leaves what another one said.
+            "BDAY" => birthday = parse_bday(value).or(birthday),
             "ANNIVERSARY" | "X-ANNIVERSARY" => {
-                anniversary = parse_bday(value);
+                anniversary = parse_bday(value).or(anniversary);
             }
-            "NOTE" => notes = Some(unescape(value)),
+            "NOTE" => notes = Some(unescape(value)).filter(|it| !it.is_empty()).or(notes),
             "REV" => {
                 updated_at = DateTime::parse_from_rfc3339(value)
                     .ok()
@@ -317,31 +313,11 @@ pub fn parse_vcard(
                     || address.postal_code.is_some()
                     || address.country.is_some()
                 {
-                    addresses.push(address);
+                    pending_addresses.push((group.clone(), address));
                 }
             }
             "MEMBER" | "X-ADDRESSBOOKSERVER-MEMBER" => {
-                // Spec form: `MEMBER;CN=Alice:mailto:alice@example.com`.
-                // We extract the email (after `mailto:`) and the
-                // optional CN parameter from the head. urn:uuid:
-                // references — used when a server links groups by
-                // their underlying contact UID — are accepted and
-                // surfaced as members with no resolvable email; we
-                // skip those because the picker needs an email.
-                let trimmed = unescape(value);
-                let email = trimmed
-                    .strip_prefix("mailto:")
-                    .or_else(|| trimmed.strip_prefix("MAILTO:"))
-                    .map(|s| s.to_string());
-                if let Some(email) = email.filter(|s| !s.is_empty()) {
-                    // CN parameter lives on the head as
-                    // `MEMBER;CN=Alice` (case-insensitive). Other
-                    // parameters (e.g. `MEMBER;TYPE=…`) are not
-                    // semantically used by groups, so we just look
-                    // for CN.
-                    let name = extract_cn_param(head);
-                    members.push(GroupMember { name, email });
-                }
+                join_member(&mut members, member_of(head, value));
             }
             _ => { /* unknown / unsupported property; skip silently */ }
         }
@@ -367,20 +343,25 @@ pub fn parse_vcard(
     // WINS over the TYPE parameter: `item1.TEL;TYPE=HOME` + `item1.X-ABLabel:
     // Ferienhaus` means the user renamed that number, and "home" is the
     // leftover Apple keeps for compatibility.
+    let custom = |group: Option<String>| groups.get(&group?).cloned();
     let resolve = |pending: Vec<(Option<String>, cal_core::ContactValue)>| {
         pending
             .into_iter()
-            .map(|(group, mut entry)| {
-                if let Some(custom) = group.and_then(|g| groups.get(&g)) {
-                    entry.label = Some(custom.clone());
-                }
-                entry
+            .map(|(group, entry)| cal_core::ContactValue {
+                label: custom(group).or(entry.label),
+                ..entry
             })
             .collect::<Vec<_>>()
     };
     let emails = resolve(pending_emails);
     let phone_numbers = resolve(pending_phones);
     let urls = resolve(pending_urls);
+    let addresses = pending_addresses.into_iter();
+    let addresses = addresses.map(|(group, entry)| cal_core::ContactAddress {
+        label: custom(group).or(entry.label),
+        ..entry
+    });
+    let addresses = addresses.collect();
 
     let now = Utc::now();
     Ok(Contact {
@@ -604,26 +585,77 @@ pub fn parse_vcard_photo(raw: &str) -> Option<ContactPhoto> {
     None
 }
 
-/// The contacts a group names as its members by their UID, as Apple does, and not by an
-/// address.
-pub fn member_uids(raw: &str) -> Vec<String> {
-    let unfolded = unfold(raw);
-    let members = unfolded.lines().filter_map(|line| {
-        let (head, value) = split_property(line.trim_end_matches('\r'))?;
-        let name = head.split(';').next().unwrap_or("");
-        let name = name.rsplit('.').next().unwrap_or(name).to_ascii_uppercase();
-        let is_member = matches!(name.as_str(), "MEMBER" | "X-ADDRESSBOOKSERVER-MEMBER");
-        let value = unescape(value);
-        let uid = bare_uid(&value);
-        (is_member && uid.len() < value.trim().len()).then(|| uid.to_owned())
-    });
-    let mut uids: Vec<String> = Vec::new();
-    for uid in members {
-        if !uids.contains(&uid) {
-            uids.push(uid);
+/// The properties that say what a card is, vCard 4.0's and Apple's.
+pub(crate) const KINDS: [&str; 2] = ["KIND", "X-ADDRESSBOOKSERVER-KIND"];
+
+/// A group, said with both: Apple Contacts and Nextcloud read the X- variant on 3.0, clients of
+/// vCard 4.0 `KIND`.
+pub(crate) const GROUP: &str = "KIND:group\r\nX-ADDRESSBOOKSERVER-KIND:group\r\n";
+
+/// The properties a group names its members with: vCard 4.0's and Apple's.
+pub(crate) const MEMBERS: [&str; 2] = ["MEMBER", "X-ADDRESSBOOKSERVER-MEMBER"];
+
+/// Whom `MEMBER;CN=Bo:mailto:bo@example.com` names. Any other address than one for mail, mostly
+/// a card's UID, is what the group calls the member.
+pub(crate) fn member_of(head: &str, value: &str) -> GroupMember {
+    let value = unescape(value).trim().to_owned();
+    let name = extract_cn_param(head);
+    let (email, reference) = match value.get(..MAILTO.len()) {
+        Some(scheme) if scheme.eq_ignore_ascii_case(MAILTO) => {
+            (value[MAILTO.len()..].to_owned(), None)
         }
+        _ => (String::new(), Some(value)),
+    };
+    GroupMember {
+        name,
+        email,
+        reference,
     }
-    uids
+}
+
+const MAILTO: &str = "mailto:";
+
+/// The line that names `member`, if anything does.
+pub(crate) fn member_property(property: &str, member: &GroupMember) -> String {
+    let value = match &member.reference {
+        Some(reference) => reference.clone(),
+        None if member.email.is_empty() => return String::new(),
+        None => format!("{MAILTO}{}", member.email),
+    };
+    // CN holds the display name, so a list of addresses stays readable.
+    let name = member.name.as_deref().filter(|name| !name.is_empty());
+    let name = name.map(|name| format!(";CN={}", escape_param(name)));
+    let name = name.unwrap_or_default();
+    format!("{property}{name}:{}\r\n", escape(&value))
+}
+
+/// What is the same for two lines that name one member.
+pub(crate) fn member_key(member: &GroupMember) -> String {
+    match &member.reference {
+        Some(reference) => bare_uid(reference).to_lowercase(),
+        None => format!("{MAILTO}{}", member.email.trim().to_lowercase()),
+    }
+}
+
+/// `member` among `members`, once: a group may name everyone with both properties.
+pub(crate) fn join_member(members: &mut Vec<GroupMember>, member: GroupMember) {
+    let key = member_key(&member);
+    if key.is_empty() || key == MAILTO {
+        return;
+    }
+    match members.iter_mut().find(|known| member_key(known) == key) {
+        Some(known) => known.name = known.name.take().or(member.name),
+        None => members.push(member),
+    }
+}
+
+/// `members`, each once.
+pub(crate) fn once(members: &[GroupMember]) -> Vec<GroupMember> {
+    let mut once = Vec::with_capacity(members.len());
+    for member in members {
+        join_member(&mut once, member.clone());
+    }
+    once
 }
 
 /// `uid` without the scheme it may be written with.
@@ -776,16 +808,35 @@ pub fn build_vcard(uid: &str, contact: &NewContact) -> String {
     out.push_str("VERSION:3.0\r\n");
     out.push_str("PRODID:-//Aperio//Contacts//EN\r\n");
     out.push_str(&format!("UID:{uid}\r\n"));
-    // KIND signals "this row is a distribution list" — emit both
-    // the vCard 4.0 form (`KIND:group`) and the Apple
-    // CardDAV / vCard 3.0 form (`X-ADDRESSBOOKSERVER-KIND:group`)
-    // so a server reading either dialect picks up the group flag.
-    // Apple Contacts and Nextcloud both honour the X- variant on
-    // 3.0; vCard 4.0 clients honour `KIND`.
     if contact.members.is_some() {
-        out.push_str("KIND:group\r\n");
-        out.push_str("X-ADDRESSBOOKSERVER-KIND:group\r\n");
+        out.push_str(GROUP);
     }
+    out.push_str(&properties(contact, 0));
+    let photo = contact.photo.as_ref().filter(|it| !it.data.is_empty());
+    if let Some(photo) = photo {
+        out.push_str(&photo_line(photo, false));
+    }
+    // Emit both so each server kind can read its native form.
+    for member in once(contact.members.as_deref().unwrap_or_default()) {
+        for property in MEMBERS {
+            out.push_str(&member_property(property, &member));
+        }
+    }
+    out.push_str(&rev_line());
+    out.push_str("END:VCARD\r\n");
+    out
+}
+
+/// When the card was last changed.
+pub(crate) fn rev_line() -> String {
+    let now = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    format!("REV:{now}\r\n")
+}
+
+/// What `contact` says about somebody, all but the picture and a group's members. Its first
+/// group is the one after `item{group_seq}`.
+pub(crate) fn properties(contact: &NewContact, mut group_seq: usize) -> String {
+    let mut out = String::new();
     out.push_str(&format!("FN:{}\r\n", escape(&contact.display_name)));
     // N is always present, even when one half is blank — clients
     // (Apple Contacts, Nextcloud's UI) sort by N if FN is missing. The 4th /
@@ -818,7 +869,6 @@ pub fn build_vcard(uid: &str, contact: &NewContact) -> String {
     // where every client understands it. Anything else — "Ferienhaus", "Oma" —
     // goes out the way Apple stores it: a grouped property plus X-ABLabel, so
     // the user's own word survives instead of being flattened to "other".
-    let mut group_seq = 0usize;
     for email in &contact.emails {
         if email.value.is_empty() {
             continue;
@@ -858,9 +908,9 @@ pub fn build_vcard(uid: &str, contact: &NewContact) -> String {
     // We pack the (possibly multi-line) street into the third
     // component, leaving po-box (0) and extended-address (1) empty
     // — vCard parsers treat consecutive `;;` as "absent" so this
-    // matches what every reasonable server emits. Label rides on
-    // the `TYPE=` parameter; unrecognised labels still emit as a
-    // TYPE so the round-trip preserves user intent.
+    // matches what every reasonable server emits. The label rides on the
+    // `TYPE=` parameter, the user's own word on an `X-ABLabel` as with a
+    // number (`write_channel`).
     for address in &contact.addresses {
         if address.street.is_none()
             && address.city.is_none()
@@ -870,75 +920,45 @@ pub fn build_vcard(uid: &str, contact: &NewContact) -> String {
         {
             continue;
         }
-        let type_param = address
-            .label
-            .as_deref()
-            .filter(|s| !s.is_empty())
-            .map(|s| format!(";TYPE={}", escape_param(s)))
-            .unwrap_or_default();
+        let label = address.label.as_deref().map(str::trim);
+        let label = label.filter(|it| !it.is_empty());
+        let (known, custom) = match label {
+            Some("home" | "work" | "other") => (label, None),
+            _ => (None, label),
+        };
+        let type_param = known.map(|it| format!(";TYPE={it}")).unwrap_or_default();
+        let group = custom.map(|_| {
+            group_seq += 1;
+            format!("item{group_seq}")
+        });
+        let prefix = group.as_ref().map(|it| format!("{it}."));
         // Street can hold an embedded newline from the parse-side
         // fold of po-box / extended into street. vCard escapes `\n`
         // as `\\n` (literal backslash-n) — the `escape` helper
         // already does that.
         out.push_str(&format!(
-            "ADR{type_param}:;;{};{};{};{};{}\r\n",
+            "{}ADR{type_param}:;;{};{};{};{};{}\r\n",
+            prefix.unwrap_or_default(),
             escape(address.street.as_deref().unwrap_or("")),
             escape(address.city.as_deref().unwrap_or("")),
             escape(address.region.as_deref().unwrap_or("")),
             escape(address.postal_code.as_deref().unwrap_or("")),
             escape(address.country.as_deref().unwrap_or("")),
         ));
-    }
-    // PHOTO: emit the vCard 3.0 base64 form because
-    // every CardDAV server in the wild — iCloud, Nextcloud,
-    // Radicale, Baikal, Fastmail — round-trips it cleanly. The
-    // data: URI variant requires the server to be on vCard 4.0,
-    // which isn't a safe assumption. TYPE is derived from the
-    // MIME so Apple Contacts' UI picks the right thumbnail
-    // shape; long base64 lines are folded at 75 chars to stay
-    // inside RFC 6350 §3.2 even though most servers tolerate
-    // longer lines.
-    if let Some(photo) = contact.photo.as_ref() {
-        if !photo.data.is_empty() {
-            push_vcard_photo(&mut out, photo);
+        if let (Some(group), Some(custom)) = (group, custom) {
+            out.push_str(&format!("{group}.X-ABLabel:{}\r\n", escape(custom)));
         }
     }
-    // Group members: vCard 4.0 uses MEMBER (URI value), Apple
-    // CardDAV uses X-ADDRESSBOOKSERVER-MEMBER. Emit both so each
-    // server kind can read its native form. CN holds the optional
-    // display name so the picker round-trips human-readable
-    // labels rather than collapsing groups to bare email lists.
-    if let Some(members) = contact.members.as_ref() {
-        for m in members {
-            if m.email.is_empty() {
-                continue;
-            }
-            let cn = m
-                .name
-                .as_deref()
-                .filter(|s| !s.is_empty())
-                .map(|s| format!(";CN={}", escape_param(s)))
-                .unwrap_or_default();
-            out.push_str(&format!("MEMBER{cn}:mailto:{}\r\n", escape(&m.email),));
-            out.push_str(&format!(
-                "X-ADDRESSBOOKSERVER-MEMBER{cn}:mailto:{}\r\n",
-                escape(&m.email),
-            ));
-        }
-    }
-    out.push_str(&format!(
-        "REV:{}\r\n",
-        Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
-    ));
-    out.push_str("END:VCARD\r\n");
     out
 }
 
 /// Escape a vCard parameter value for use inside a property head
 /// (e.g. `MEMBER;CN=…:value`). Parameters tolerate fewer escapes
 /// than property values — semicolons, commas, and colons break the
-/// parser, double quotes wrap a value to preserve the unsafe chars.
+/// parser, double quotes wrap a value to preserve the unsafe chars. A
+/// line break would end the property, and no parameter holds one.
 fn escape_param(s: &str) -> String {
+    let s = s.replace(char::is_control, " ");
     if s.chars()
         .any(|c| c == ';' || c == ',' || c == ':' || c == '"')
     {
@@ -948,79 +968,33 @@ fn escape_param(s: &str) -> String {
         let cleaned = s.replace('"', "'");
         format!("\"{cleaned}\"")
     } else {
-        s.to_string()
+        s
     }
 }
 
-/// Variant of `build_vcard` for an existing `Contact`. Used by the
-/// PUT-update path — keeps the contact's UID stable so the
-/// resource URL doesn't shift, and emits the same property set as
-/// the create version.
-///
-/// `preserved_photo` is the photo body we want to re-emit on the
-/// updated resource. The Contact struct doesn't carry the bytes
-/// (the listing flag is enough for every other code path), so
-/// the CardDAV `update_contact` does a quick GET + parse to
-/// recover them when `contact.has_photo` is true — passing
-/// `None` here on an update of a contact that has a photo would
-/// silently wipe the avatar on the next PUT.
-pub fn rebuild_vcard(
-    uid: &str,
-    contact: &Contact,
-    preserved_photo: Option<ContactPhoto>,
-) -> String {
-    // Reuse the create builder; the only delta would be REV
-    // (rebuilt unconditionally above) and we don't try to preserve
-    // properties we don't model (categories, X-*, etc.). The photo
-    // travels through `NewContact.photo` so the existing emitter
-    // path handles it without a second branch.
-    let payload = NewContact {
-        display_name: contact.display_name.clone(),
-        given_name: contact.given_name.clone(),
-        family_name: contact.family_name.clone(),
-        name_prefix: contact.name_prefix.clone(),
-        name_suffix: contact.name_suffix.clone(),
-        organization: contact.organization.clone(),
-        emails: contact.emails.clone(),
-        phone_numbers: contact.phone_numbers.clone(),
-        urls: contact.urls.clone(),
-        birthday: contact.birthday,
-        anniversary: contact.anniversary,
-        job_title: contact.job_title.clone(),
-        department: contact.department.clone(),
-        notes: contact.notes.clone(),
-        addresses: contact.addresses.clone(),
-        members: contact.members.clone(),
-        photo: preserved_photo,
-        key: None,
-    };
-    build_vcard(uid, &payload)
-}
-
-/// Emit a `PHOTO` line in the vCard 3.0 base64 form, line-folded
-/// per RFC 6350 §3.2 so older parsers don't reject the entry as
-/// too-long. The MIME type is mapped onto the `TYPE=` parameter
-/// using the inverse of the lookup `decode_inline_photo` uses;
-/// unknown MIMEs fall back to `JPEG` because that's what every
-/// CardDAV reference impl treats as the safe default.
-fn push_vcard_photo(out: &mut String, photo: &ContactPhoto) {
-    let mime_lower = photo.content_type.to_ascii_lowercase();
-    let type_param = match mime_lower.as_str() {
-        "image/jpeg" | "image/jpg" => "JPEG",
-        "image/png" => "PNG",
-        "image/gif" => "GIF",
-        "image/bmp" => "BMP",
-        "image/webp" => "WEBP",
-        _ => "JPEG",
+/// A `PHOTO` line, folded per RFC 6350 §3.2 so older parsers don't
+/// reject the entry as too long. vCard 3.0 holds it as base64 with the
+/// kind of picture in `TYPE`, 4.0 as a data URI. A kind 3.0 has no word
+/// for goes as `JPEG`, which every CardDAV reference impl treats as the
+/// safe default.
+pub(crate) fn photo_line(photo: &ContactPhoto, is_four: bool) -> String {
+    let mime = photo.content_type.to_ascii_lowercase();
+    let header = match is_four {
+        true => format!("PHOTO:data:{mime};base64,"),
+        false => {
+            let kind = match mime.as_str() {
+                "image/png" => "PNG",
+                "image/gif" => "GIF",
+                "image/bmp" => "BMP",
+                "image/webp" => "WEBP",
+                _ => "JPEG",
+            };
+            format!("PHOTO;ENCODING=b;TYPE={kind}:")
+        }
     };
     let b64 = base64::engine::general_purpose::STANDARD.encode(&photo.data);
-    // RFC 6350 §3.2: lines longer than 75 octets SHOULD be folded.
-    // We fold by writing the prefix, then a CRLF + single space
-    // (the continuation marker) every 72 chars of base64 so the
-    // total line length stays well under the limit.
-    let header = format!("PHOTO;ENCODING=b;TYPE={type_param}:");
-    out.push_str(&header);
     let mut written = header.len();
+    let mut out = header;
     for chunk in b64.as_bytes().chunks(72) {
         let s = std::str::from_utf8(chunk).expect("base64 is ASCII");
         if written + s.len() > 75 {
@@ -1031,6 +1005,7 @@ fn push_vcard_photo(out: &mut String, photo: &ContactPhoto) {
         written += s.len();
     }
     out.push_str("\r\n");
+    out
 }
 
 use chrono::TimeZone;
@@ -1065,12 +1040,15 @@ fn unfold(raw: &str) -> String {
 }
 
 /// Split a property line into the part before the first `:` (name +
-/// parameters) and the value after. We DO have to ignore `:` inside
-/// quoted parameter values per the grammar, but in practice no
-/// commonly-used vCard property uses that — and supporting it
-/// would mean shipping a real grammar walker. Skip until needed.
-fn split_property(line: &str) -> Option<(&str, &str)> {
-    let idx = line.find(':')?;
+/// parameters) and the value after. A `:` inside a quoted parameter value
+/// (`CN="Team: North"`) is part of that value.
+pub(crate) fn split_property(line: &str) -> Option<(&str, &str)> {
+    let mut is_quoted = false;
+    let colon = line.find(|c| {
+        is_quoted ^= c == '"';
+        c == ':' && !is_quoted
+    });
+    let idx = colon.or_else(|| line.find(':'))?;
     Some((&line[..idx], &line[idx + 1..]))
 }
 
@@ -1098,6 +1076,18 @@ fn split_structured(value: &str) -> Vec<String> {
     }
     parts.push(current);
     parts
+}
+
+/// The components of a structured value as they are written.
+pub(crate) fn raw_components(value: &str) -> Vec<&str> {
+    let mut is_escaped = false;
+    value
+        .split(|c| {
+            let splits = c == ';' && !is_escaped;
+            is_escaped = c == '\\' && !is_escaped;
+            splits
+        })
+        .collect()
 }
 
 /// Unescape a non-structured value: `\\` → `\`, `\,` → `,`, `\;` →
@@ -1194,6 +1184,20 @@ mod tests {
 
     fn parse(body: &str) -> Contact {
         parse_vcard(body, "list-x", "id-x".into(), Some("etag-x".into())).unwrap()
+    }
+
+    /// A break in a name would end the line a group names its member with.
+    #[test]
+    fn a_member_is_told_in_one_line() {
+        let member = GroupMember {
+            name: Some("Muster GmbH\nVertrieb".into()),
+            email: "team@example.org".into(),
+            reference: None,
+        };
+        assert_eq!(
+            member_property("MEMBER", &member),
+            "MEMBER;CN=Muster GmbH Vertrieb:mailto:team@example.org\r\n"
+        );
     }
 
     /// The smallest contact the writer accepts — every labelled-channel test
@@ -1473,46 +1477,6 @@ mod tests {
         assert_eq!(parsed.notes.as_deref(), Some("Line one\nLine two"));
     }
 
-    #[test]
-    fn rebuild_round_trips_contact() {
-        let original = Contact {
-            urls: Vec::new(),
-            anniversary: None,
-            job_title: None,
-            name_prefix: None,
-            name_suffix: None,
-            department: None,
-            id: "id-x".into(),
-            list_id: "list".into(),
-            display_name: "Jane Doe".into(),
-            given_name: Some("Jane".into()),
-            family_name: Some("Doe".into()),
-            organization: Some("Beispiel AG".into()),
-            emails: vec!["jane@example.com".into()],
-            phone_numbers: vec!["+49 170 1234567".into()],
-            birthday: Some(NaiveDate::from_ymd_opt(1990, 3, 15).unwrap()),
-            notes: None,
-            members: None,
-            has_photo: false,
-            addresses: Vec::new(),
-            created_at: Utc::now(),
-            updated_at: Utc::now(),
-            etag: Some("etag-1".into()),
-            pending: None,
-            was: None,
-            original_left_in: None,
-        };
-        let body = rebuild_vcard("uid-2", &original, None);
-        let reparsed = parse(&body);
-        assert_eq!(reparsed.display_name, "Jane Doe");
-        assert_eq!(reparsed.given_name.as_deref(), Some("Jane"));
-        assert_eq!(reparsed.family_name.as_deref(), Some("Doe"));
-        assert_eq!(reparsed.organization.as_deref(), Some("Beispiel AG"));
-        assert_eq!(reparsed.emails, vec!["jane@example.com".to_string()]);
-        assert_eq!(reparsed.phone_numbers, vec!["+49 170 1234567".to_string()],);
-        assert_eq!(reparsed.birthday, original.birthday);
-    }
-
     /// Sample PNG bytes shared across the PHOTO tests. Real PNG
     /// (signature + IHDR + IDAT + IEND) so the round-trip exercises
     /// the same decoder path a server would feed us.
@@ -1572,64 +1536,6 @@ mod tests {
         let extracted = parse_vcard_photo(&body).expect("data URI decodes");
         assert_eq!(extracted.content_type, "image/png");
         assert_eq!(extracted.data, PNG_1X1.to_vec());
-    }
-
-    #[test]
-    fn folded_photo_lines_reassemble_before_decode() {
-        // Force the builder to fold (PNG_1X1 is ~75 bytes base64).
-        let photo = ContactPhoto {
-            content_type: "image/png".into(),
-            data: PNG_1X1.to_vec(),
-        };
-        let mut s = String::new();
-        push_vcard_photo(&mut s, &photo);
-        // The emitter MUST fold long base64 onto continuation
-        // lines — confirm we actually produced one so this test
-        // covers the fold-handling path through `unfold`.
-        assert!(s.contains("\r\n "));
-        let body = format!("BEGIN:VCARD\r\nVERSION:3.0\r\nFN:T\r\n{s}END:VCARD\r\n");
-        let extracted = parse_vcard_photo(&body).expect("folded photo decodes");
-        assert_eq!(extracted.data, PNG_1X1.to_vec());
-    }
-
-    #[test]
-    fn rebuild_carries_preserved_photo_back_into_vcard() {
-        let contact = Contact {
-            urls: Vec::new(),
-            anniversary: None,
-            job_title: None,
-            name_prefix: None,
-            name_suffix: None,
-            department: None,
-            id: "id".into(),
-            list_id: "list".into(),
-            display_name: "Has Photo".into(),
-            given_name: None,
-            family_name: None,
-            organization: None,
-            emails: Vec::new(),
-            phone_numbers: Vec::new(),
-            birthday: None,
-            notes: None,
-            members: None,
-            has_photo: true,
-            addresses: Vec::new(),
-            created_at: Utc::now(),
-            updated_at: Utc::now(),
-            etag: None,
-            pending: None,
-            was: None,
-            original_left_in: None,
-        };
-        let photo = ContactPhoto {
-            content_type: "image/png".into(),
-            data: PNG_1X1.to_vec(),
-        };
-        let body = rebuild_vcard("uid", &contact, Some(photo.clone()));
-        let reparsed = parse(&body);
-        assert!(reparsed.has_photo);
-        let extracted = parse_vcard_photo(&body).expect("photo present");
-        assert_eq!(extracted.data, photo.data);
     }
 
     #[test]
@@ -1728,5 +1634,55 @@ mod tests {
         assert_eq!(back.anniversary, contact.anniversary);
         assert_eq!(back.job_title.as_deref(), Some("Werkstattleiter"));
         assert_eq!(back.department.as_deref(), Some("Technik"));
+    }
+
+    /// A group names its members by an address or by a card, and everybody may be named with
+    /// both properties.
+    #[test]
+    fn a_member_is_read_once_however_it_is_named() {
+        let card = "BEGIN:VCARD\r\nVERSION:3.0\r\nUID:g1\r\nFN:Team\r\n\
+            X-ADDRESSBOOKSERVER-KIND:group\r\n\
+            MEMBER:mailto:bo@example.com\r\n\
+            X-ADDRESSBOOKSERVER-MEMBER;CN=\"Bo: North\":MAILTO:Bo@example.com\r\n\
+            MEMBER:urn:uuid:AB-1\r\n\
+            X-ADDRESSBOOKSERVER-MEMBER:urn:uuid:ab-1\r\n\
+            MEMBER:mailto:\r\nMEMBER:\r\nEND:VCARD\r\n";
+        let members = parse(card).members.unwrap();
+        let member = |name: Option<&str>, email: &str, reference: Option<&str>| GroupMember {
+            name: name.map(Into::into),
+            email: email.into(),
+            reference: reference.map(Into::into),
+        };
+        let bo = member(Some("Bo: North"), "bo@example.com", None);
+        assert_eq!(members, [bo, member(None, "", Some("urn:uuid:AB-1"))]);
+
+        let written = NewContact {
+            members: Some(members.clone()),
+            ..sample_new_contact()
+        };
+        assert_eq!(parse(&build_vcard("g1", &written)).members, Some(members));
+    }
+
+    #[test]
+    fn a_picture_is_written_as_its_version_has_it() {
+        let photo = ContactPhoto {
+            content_type: "image/png".into(),
+            data: PNG_1X1.to_vec(),
+        };
+        for (is_four, start) in [
+            (false, "PHOTO;ENCODING=b;TYPE=PNG:"),
+            (true, "PHOTO:data:image/png;base64,"),
+        ] {
+            let line = photo_line(&photo, is_four);
+            assert!(line.starts_with(start), "{line}");
+            assert!(line.lines().all(|it| it.len() <= 75), "{line}");
+            assert!(line.contains("\r\n "), "{line}");
+            let card = format!("BEGIN:VCARD\r\n{line}END:VCARD\r\n");
+            let read = parse_vcard_photo(&card).unwrap();
+            assert_eq!(
+                (read.content_type, read.data),
+                (photo.content_type.clone(), photo.data.clone())
+            );
+        }
     }
 }

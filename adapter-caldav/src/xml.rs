@@ -201,6 +201,8 @@ pub struct ResponseEntry {
     /// caveats as `calendar_data` — `capture_text` appends rather
     /// than overwrites.
     pub address_data: Option<String>,
+    /// Whether the server says there is no such resource.
+    pub is_gone: bool,
 }
 
 /// Walk a multistatus document and emit one [`ResponseEntry`] per
@@ -219,6 +221,7 @@ pub fn parse_multistatus(body: &str) -> CaldavResult<Vec<ResponseEntry>> {
     let mut in_response = false;
     let mut in_resourcetype = false;
     let mut in_supported_set = false;
+    let mut in_propstat = false;
     // Where the next text event should land.
     let mut text_target: TextTarget = TextTarget::None;
 
@@ -239,7 +242,11 @@ pub fn parse_multistatus(body: &str) -> CaldavResult<Vec<ResponseEntry>> {
                     continue;
                 };
 
-                if local_name_eq(name, b"resourcetype") {
+                if local_name_eq(name, b"propstat") {
+                    in_propstat = true;
+                } else if local_name_eq(name, b"status") && !in_propstat {
+                    text_target = TextTarget::Status;
+                } else if local_name_eq(name, b"resourcetype") {
                     in_resourcetype = true;
                 } else if local_name_eq(name, b"supported-calendar-component-set") {
                     in_supported_set = true;
@@ -289,10 +296,13 @@ pub fn parse_multistatus(body: &str) -> CaldavResult<Vec<ResponseEntry>> {
                     in_response = false;
                     in_resourcetype = false;
                     in_supported_set = false;
+                    in_propstat = false;
                     text_target = TextTarget::None;
                     continue;
                 }
-                if local_name_eq(name, b"resourcetype") {
+                if local_name_eq(name, b"propstat") {
+                    in_propstat = false;
+                } else if local_name_eq(name, b"resourcetype") {
                     in_resourcetype = false;
                 } else if local_name_eq(name, b"supported-calendar-component-set") {
                     in_supported_set = false;
@@ -337,6 +347,7 @@ enum TextTarget {
     Color,
     CalendarData,
     AddressData,
+    Status,
 }
 
 fn capture_text(current: &mut Option<ResponseEntry>, target: TextTarget, text: &str) {
@@ -418,6 +429,10 @@ fn capture_text(current: &mut Option<ResponseEntry>, target: TextTarget, text: &
                 }
             }
         }
+        TextTarget::Status => {
+            let status = parse_http_status_line(text.trim());
+            entry.is_gone = matches!(status, Some(404 | 410));
+        }
         TextTarget::None => {}
     }
 }
@@ -481,6 +496,20 @@ fn parse_http_status_line(s: &str) -> Option<u16> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Only the status of the resource itself says that, not one of its properties.
+    #[test]
+    fn a_resource_that_is_gone_says_so() {
+        let body = r#"<d:multistatus xmlns:d="DAV:">
+            <d:response><d:href>/gone</d:href><d:status>HTTP/1.1 404 Not Found</d:status></d:response>
+            <d:response><d:href>/there</d:href><d:propstat><d:prop><d:getetag/></d:prop>
+            <d:status>HTTP/1.1 404 Not Found</d:status></d:propstat></d:response>
+            <d:response><d:href>/broken</d:href><d:status>HTTP/1.1 500 No</d:status></d:response>
+        </d:multistatus>"#;
+        let entries = parse_multistatus(body).unwrap();
+        let gone = entries.iter().map(|it| it.is_gone);
+        assert_eq!(gone.collect::<Vec<_>>(), [true, false, false]);
+    }
 
     #[test]
     fn extracts_principal_href() {
