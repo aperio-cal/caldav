@@ -8,6 +8,7 @@
 
 mod auth;
 pub mod calendars;
+mod card;
 pub mod config;
 pub mod contacts;
 mod created;
@@ -46,6 +47,9 @@ use url::Url;
 pub use config::{AuthKind, CaldavAccountConfig, Credentials};
 pub use discovery::Discovery;
 pub use error::{CaldavError, CaldavResult};
+
+/// The tag of a `sync:` token of an address book in which a group names members by their cards.
+const SYNC_NAMES_CARDS: &str = "sync-cards:";
 
 /// One configured CalDAV account. Cheap to clone — the `Client`s
 /// are reference-counted by reqwest and the `Mutex`es only protect
@@ -492,7 +496,13 @@ impl CaldavAdapter {
         let contacts = contacts::get_contacts(&self.http, book_url, &self.credentials)
             .await
             .map_err(to_core_error)?;
-        let new_token = self.bootstrap_token(book_url).await?;
+        let mut new_token = self.bootstrap_token(book_url).await?;
+        if contacts.iter().any(contacts::names_a_card) {
+            let synced = new_token.as_ref().and_then(|it| it.strip_prefix("sync:"));
+            new_token = synced
+                .map(|token| format!("{SYNC_NAMES_CARDS}{token}"))
+                .or(new_token);
+        }
         Ok(ChangeSet {
             changes: contacts,
             deletions: Vec::new(),
@@ -540,10 +550,15 @@ impl CaldavAdapter {
     /// Per-resource sync-collection contacts delta. Like tasks, a CalDAV
     /// contact's id is `{href}|{uid}`, so removed hrefs map to `native_id`
     /// and per-resource deletions work directly.
+    ///
+    /// A group shows the name and the address that stand in its members'
+    /// cards. A change of one of those, or of the group, needs the rest of
+    /// the book: it is read in full then (`names_cards`).
     async fn contacts_sync_incremental(
         &self,
         book_url: &Url,
         sync_token: &str,
+        names_cards: bool,
     ) -> CoreResult<ChangeSet<Contact>> {
         let result = match sync::sync_collection(
             &self.http,
@@ -558,6 +573,9 @@ impl CaldavAdapter {
             Err(err) if busy_detail(&err).is_some() => return Err(to_core_error(err)),
             Err(_) => return self.contacts_bootstrap(book_url).await,
         };
+        if names_cards && !(result.changed.is_empty() && result.deleted.is_empty()) {
+            return self.contacts_bootstrap(book_url).await;
+        }
         let next_token = result
             .sync_token
             .clone()
@@ -567,10 +585,18 @@ impl CaldavAdapter {
                 .await
                 .map_err(to_core_error)?;
         let changes = contacts::parse_contact_entries(&entries, book_url.as_str());
+        if changes.iter().any(contacts::names_a_card) {
+            return self.contacts_bootstrap(book_url).await;
+        }
+        let tag = if names_cards {
+            SYNC_NAMES_CARDS
+        } else {
+            "sync:"
+        };
         Ok(ChangeSet {
             changes,
             deletions: result.deleted,
-            new_token: Some(format!("sync:{next_token}")),
+            new_token: Some(format!("{tag}{next_token}")),
             full_resync: false,
             complete: false,
             unfetched: Vec::new(),
@@ -1566,8 +1592,10 @@ impl ContactsFeature for CaldavAdapter {
             Url::parse(list_id).map_err(|err| CoreError::InvalidInput(err.to_string()))?;
         match since_token {
             Some(t) => {
-                if let Some(sync_token) = t.strip_prefix("sync:") {
-                    self.contacts_sync_incremental(&list_url, sync_token).await
+                let named = t.strip_prefix(SYNC_NAMES_CARDS);
+                if let Some(sync_token) = named.or_else(|| t.strip_prefix("sync:")) {
+                    self.contacts_sync_incremental(&list_url, sync_token, named.is_some())
+                        .await
                 } else if let Some(ctag) = t.strip_prefix("ctag:") {
                     self.contacts_ctag_gated(&list_url, Some(ctag)).await
                 } else {
@@ -1637,16 +1665,6 @@ impl ContactsFeature for CaldavAdapter {
         contacts::get_contact_photo(&self.http, &base, contact_id, &self.credentials)
             .await
             .map_err(to_core_error)
-    }
-
-    async fn whole_contact(&self, contact: &Contact) -> CoreResult<Option<Contact>> {
-        if contact.members.is_none() {
-            return Ok(None);
-        }
-        let book = Url::parse(&contact.list_id)
-            .map_err(|e| CoreError::InvalidInput(format!("contact list id is not a URL: {e}")))?;
-        let whole = contacts::whole_group(&self.http, &book, contact, &self.credentials).await;
-        whole.map(Some).map_err(to_core_error)
     }
 
     async fn set_contact_photo(
@@ -3405,5 +3423,78 @@ END:VCARD</cr:address-data>
         assert_eq!(cs.changes.len(), 1);
         assert_eq!(cs.deletions, vec!["/book/gone.vcf".to_string()]);
         assert_eq!(cs.new_token.as_deref(), Some("sync:ST2"));
+    }
+
+    /// A group shows what stands in its members' cards. Once one of a book names them so, any
+    /// change there has the book read in full, and its token says so.
+    #[tokio::test]
+    async fn a_book_whose_group_names_cards_is_read_whole() {
+        const GROUP: &str =
+            "BEGIN:VCARD\nUID:g\nFN:Team\nKIND:group\nMEMBER:urn:uuid:c1\nEND:VCARD";
+        const ALICE: &str = "BEGIN:VCARD\nUID:c1\nFN:Alice\nEND:VCARD";
+        fn answer(cards: &[(&str, &str)], with_cards: bool) -> String {
+            let cards = cards.iter().map(|(at, card)| {
+                let card = match with_cards {
+                    true => format!("<cr:address-data>{card}</cr:address-data>"),
+                    false => String::new(),
+                };
+                format!(
+                    "<d:response><d:href>/book/{at}.vcf</d:href><d:propstat><d:prop>\
+                     <d:getetag>1</d:getetag>{card}</d:prop><d:status>HTTP/1.1 200 OK</d:status>\
+                     </d:propstat></d:response>"
+                )
+            });
+            format!(
+                "<d:multistatus xmlns:d=\"DAV:\" xmlns:cr=\"urn:ietf:params:xml:ns:carddav\">{}\
+                 <d:sync-token>ST2</d:sync-token></d:multistatus>",
+                cards.collect::<String>()
+            )
+        }
+        let (team, alice) = (("g", GROUP), ("c1", ALICE));
+        for (since, changed, whole, next) in [
+            (None, vec![], true, "sync-cards:ST2"),
+            (Some("sync:ST1"), vec![team], true, "sync-cards:ST2"),
+            (Some("sync:ST1"), vec![alice], false, "sync:ST2"),
+            (Some("sync-cards:ST1"), vec![alice], true, "sync-cards:ST2"),
+            (Some("sync-cards:ST1"), vec![], false, "sync-cards:ST2"),
+        ] {
+            let mut server = Server::new_async().await;
+            let asked = |body: &str| mockito::Matcher::Regex(body.into());
+            for (method, body, answer) in [
+                ("REPORT", "sync-collection", answer(&changed, false)),
+                ("PROPFIND", "", answer(&[team, alice], false)),
+            ] {
+                let mock = server.mock(method, "/book/").match_body(asked(body));
+                mock.with_status(207).with_body(answer).create_async().await;
+            }
+            let cards = server.mock("REPORT", "/book/").with_status(207);
+            let cards = cards.match_body(asked("multiget"));
+            let _cards = cards
+                .with_body_from_request(move |request| {
+                    let body = request.utf8_lossy_body().unwrap().into_owned();
+                    let named = |(at, _): &&(&str, &str)| body.contains(&format!("{at}.vcf"));
+                    let named: Vec<_> = [team, alice].iter().filter(named).copied().collect();
+                    answer(&named, true).into()
+                })
+                .create_async()
+                .await;
+            let book = format!("{}/book/", server.url());
+            let delta = build_adapter(&server)
+                .get_contacts_delta(&book, since)
+                .await;
+            let delta = delta.unwrap();
+            assert_eq!(delta.full_resync, whole, "{since:?} {changed:?}");
+            assert_eq!(
+                delta.new_token.as_deref(),
+                Some(next),
+                "{since:?} {changed:?}"
+            );
+            let all = if whole { 2 } else { changed.len() };
+            assert_eq!(delta.changes.len(), all, "{since:?} {changed:?}");
+            let members = delta.changes.iter().filter_map(|it| it.members.as_ref());
+            for member in members.flatten() {
+                assert_eq!(member.name.as_deref(), Some("Alice"));
+            }
+        }
     }
 }

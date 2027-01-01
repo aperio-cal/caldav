@@ -24,6 +24,8 @@
 //!     (DAV:displayname is namespace-agnostic and the existing
 //!     helper handles the 207-inside-failed-propstat case).
 
+use std::collections::{HashMap, HashSet};
+
 use cal_core::{Contact, ContactList, ContactPhoto, ContainerColor, GroupMember, NewContact};
 use reqwest::{
     header::{HeaderName, HeaderValue, ACCEPT, CONTENT_TYPE, ETAG, IF_MATCH, IF_NONE_MATCH},
@@ -32,6 +34,7 @@ use reqwest::{
 use url::Url;
 
 use crate::auth::auth_header;
+use crate::card::Card;
 use crate::config::Credentials;
 use crate::created::{created_under, minted_uid, put_new, Holds};
 use crate::error::{CaldavError, CaldavResult};
@@ -40,7 +43,7 @@ use crate::http::{expect_write, SendRetrying};
 // A contact id has the same `{href}|{uid}` shape as an event id.
 use crate::mapping::decode_event_id as decode_id;
 use crate::vcard::{
-    bare_uid, build_vcard, member_uids, parse_vcard, parse_vcard_photo, rebuild_vcard,
+    bare_uid, build_vcard, join_member, member_key, parse_vcard, parse_vcard_photo,
 };
 use crate::xml::{parse_multistatus, ResponseEntry};
 
@@ -138,7 +141,113 @@ pub async fn get_contacts(
     }
     let entries =
         crate::sync::addressbook_multiget(client, addressbook_url, &hrefs, credentials).await?;
-    Ok(parse_contact_entries(&entries, addressbook_url.as_str()))
+    let mut contacts = parse_contact_entries(&entries, addressbook_url.as_str());
+    name_members(&mut contacts);
+    Ok(contacts)
+}
+
+/// The UID of the card `contact` was read from, if it has one.
+fn uid_of(contact: &Contact) -> Option<&str> {
+    // The id of a card without a UID has the resource's name in its place.
+    let (href, uid) = decode_id(&contact.id);
+    (href != Some(uid)).then_some(uid)
+}
+
+/// Whether a group names one of its members by a card of the book, and not by an address.
+pub fn names_a_card(contact: &Contact) -> bool {
+    let mut members = contact.members.iter().flatten();
+    members.any(|member| member.reference.is_some())
+}
+
+/// Gives the members their groups name by a card the name and the address that stand in it.
+/// `contacts` are all of a book. Whoever has no card in it goes to the end.
+fn name_members(contacts: &mut [Contact]) {
+    if !contacts.iter().any(names_a_card) {
+        return;
+    }
+    let cards: HashMap<String, (String, String)> = contacts
+        .iter()
+        .filter_map(|it| {
+            let email = it.emails.first().map(|email| email.value.clone());
+            let card = (it.display_name.clone(), email.unwrap_or_default());
+            Some((bare_uid(uid_of(it)?).to_lowercase(), card))
+        })
+        .collect();
+    for members in contacts.iter_mut().filter_map(|it| it.members.as_mut()) {
+        for member in members.iter_mut().filter(|it| it.reference.is_some()) {
+            if let Some((name, email)) = cards.get(&member_key(member)) {
+                member.name = Some(name.clone());
+                member.email = email.clone();
+            }
+        }
+        members.sort_by_key(|member| member.called().is_empty());
+    }
+}
+
+/// `members` as a group is to name them. Whoever was typed and is one person in the book is
+/// named by that card: it is the only way Apple knows a member. Of several with the address it
+/// is the one of that name. `stood` are the group's own, who stay named as they are.
+async fn known_members(
+    client: &Client,
+    addressbook_url: &Url,
+    members: Vec<GroupMember>,
+    stood: &[GroupMember],
+    credentials: &Credentials,
+) -> CaldavResult<Vec<GroupMember>> {
+    let is_new = |member: &GroupMember| {
+        let key = member_key(member);
+        member.reference.is_none() && !stood.iter().any(|it| member_key(it) == key)
+    };
+    if !members.iter().any(is_new) {
+        return Ok(members);
+    }
+    let book = get_contacts(client, addressbook_url, credentials).await;
+    let book = book.map_err(CaldavError::of_a_read)?;
+    let mut taken: HashSet<String> = members.iter().map(member_key).collect();
+    let mut known = Vec::with_capacity(members.len());
+    for member in members {
+        if !is_new(&member) {
+            join_member(&mut known, member);
+            continue;
+        }
+        let address = member.email.trim();
+        let people = book.iter().filter(|person| {
+            let mut theirs = person.emails.iter();
+            person.members.is_none()
+                && theirs.any(|it| it.value.trim().eq_ignore_ascii_case(address))
+        });
+        let people = people.filter_map(|person| {
+            let uid = uid_of(person)?;
+            let email = person.emails.first().map(|email| email.value.clone());
+            Some(GroupMember {
+                name: Some(person.display_name.clone()),
+                email: email.unwrap_or_default(),
+                reference: Some(match uid.contains(':') {
+                    true => uid.to_owned(),
+                    false => format!("urn:uuid:{uid}"),
+                }),
+            })
+        });
+        let people: Vec<_> = people.collect();
+        let is_free = |it: &&GroupMember| !taken.contains(&member_key(it));
+        let free: Vec<_> = people.iter().filter(is_free).collect();
+        let mut so_called = free.iter().filter(|it| it.name == member.name);
+        let one = match (so_called.next(), so_called.next()) {
+            (Some(one), None) => Some(*one),
+            _ if free.len() == 1 => Some(free[0]),
+            _ => None,
+        };
+        match one {
+            Some(one) => {
+                taken.insert(member_key(one));
+                known.push(one.clone());
+            }
+            // Everybody with this address is in the group.
+            None if free.is_empty() && !people.is_empty() => {}
+            None => join_member(&mut known, member),
+        }
+    }
+    Ok(known)
 }
 
 /// Map multistatus entries carrying `address-data` (from `get_contacts`'s
@@ -167,9 +276,13 @@ pub fn parse_contact_entries(entries: &[ResponseEntry], list_id: &str) -> Vec<Co
 pub async fn create_contact(
     client: &Client,
     addressbook_url: &Url,
-    new: NewContact,
+    mut new: NewContact,
     credentials: &Credentials,
 ) -> CaldavResult<Contact> {
+    if let Some(members) = new.members.take() {
+        let members = known_members(client, addressbook_url, members, &[], credentials).await?;
+        new.members = Some(members);
+    }
     let uid = minted_uid(new.key.as_deref());
     let resource = resource_url(addressbook_url, &uid)?;
     let body = build_vcard(&uid, &new);
@@ -229,44 +342,40 @@ pub async fn create_contact(
     })
 }
 
+/// A PUT replaces the whole card, so the one that stands is read first, and only what the user
+/// changed is changed in it. Where that read fails nothing is written. A card that changed since
+/// the user saw it is turned down by the version they saw.
 pub async fn update_contact(
     client: &Client,
-    contact: Contact,
+    mut contact: Contact,
     credentials: &Credentials,
 ) -> CaldavResult<Contact> {
     let list_url = Url::parse(&contact.list_id)
         .map_err(|e| CaldavError::Config(format!("contact.list_id is not a URL: {e}")))?;
     let resource = resource_url_for_contact(&list_url, &contact.id)?;
-    let (_, uid) = decode_id(&contact.id);
-    // Photo preservation: vCard PUTs are full-resource replacements
-    // — leaving PHOTO out of the rebuilt body would wipe the
-    // server-side avatar even when the user only touched a phone
-    // number. Pull the current resource first, lift its inline
-    // PHOTO (if any), and pass it through the rebuilder. The GET
-    // costs us a round-trip but only for contacts whose listing
-    // flag claims an avatar; photo-less contacts skip it.
-    // One that fails for any reason stops the update with
-    // nothing written: without the photo, the PUT would wipe it.
-    let preserved_photo = if contact.has_photo {
-        let (body, _) = fetch_vcard_body(client, &resource, credentials).await?;
-        parse_vcard_photo(&body)
-    } else {
-        None
-    };
-    let body = rebuild_vcard(uid, &contact, preserved_photo);
+    let (body, standing) = fetch_vcard_body(client, &resource, credentials).await?;
+    let mut card = Card::read(&body)?;
+    card.set_contact(&contact)?;
+    if let Some(members) = contact.members.take() {
+        let stood = parse_vcard(&body, &contact.list_id, contact.id.clone(), None)?;
+        let stood = stood.members.unwrap_or_default();
+        let members = known_members(client, &list_url, members, &stood, credentials).await?;
+        card.set_members(&members);
+        contact.members = Some(members);
+    }
     let mut headers = auth_header(credentials)?;
     headers.insert(
         CONTENT_TYPE,
         HeaderValue::from_static("text/vcard; charset=utf-8"),
     );
-    if let Some(etag) = &contact.etag {
+    if let Some(etag) = contact.etag.as_ref().or(standing.as_ref()) {
         let value = HeaderValue::from_str(etag).map_err(|e| CaldavError::Config(e.to_string()))?;
         headers.insert(IF_MATCH, value);
     }
     let response = client
         .put(resource.clone())
         .headers(headers)
-        .body(body)
+        .body(card.text())
         .send_write()
         .await?
         .settled(resource.as_str())
@@ -336,43 +445,6 @@ async fn fetch_vcard_body(
     Ok((response.text().await?, etag))
 }
 
-/// The group `seen` as its book has it now, with the members it names by their UID as well,
-/// which a listing leaves out. One without an address has an empty one, and one that is not in
-/// the book any more is no member.
-pub async fn whole_group(
-    client: &Client,
-    addressbook_url: &Url,
-    seen: &Contact,
-    credentials: &Credentials,
-) -> CaldavResult<Contact> {
-    let resource = resource_url_for_contact(addressbook_url, &seen.id)?;
-    let (body, etag) = fetch_vcard_body(client, &resource, credentials).await?;
-    let mut whole = parse_vcard(&body, &seen.list_id, seen.id.clone(), etag)?;
-    let uids = member_uids(&body);
-    if uids.is_empty() {
-        return Ok(whole);
-    }
-    let people = get_contacts(client, addressbook_url, credentials).await?;
-    let members = whole.members.get_or_insert_with(Vec::new);
-    for uid in uids {
-        let is_named = |person: &&Contact| bare_uid(decode_id(&person.id).1) == uid;
-        let Some(person) = people.iter().find(is_named) else {
-            continue;
-        };
-        let email = person.emails.first().map(|email| email.value.clone());
-        let email = email.unwrap_or_default();
-        if email.is_empty()
-            || !members
-                .iter()
-                .any(|it| it.email.eq_ignore_ascii_case(&email))
-        {
-            let name = Some(person.display_name.clone());
-            members.push(GroupMember { name, email });
-        }
-    }
-    Ok(whole)
-}
-
 /// Fetch a contact's avatar by re-reading the vCard and pulling
 /// out the inline PHOTO body. The byte path costs one GET; an
 /// absent or URL-only PHOTO yields `Ok(None)`.
@@ -389,10 +461,8 @@ pub async fn get_contact_photo(
 
 /// Write or replace a contact's avatar. CardDAV doesn't have a
 /// dedicated photo endpoint — the PHOTO property lives inside
-/// the vCard — so we round-trip the entire resource: GET to
-/// pick up the current state (etag + every property we'd
-/// otherwise drop), re-emit with the new PHOTO embedded, and
-/// PUT back with `If-Match` so a concurrent edit doesn't get
+/// the vCard — so the card is read, its picture exchanged, and the
+/// whole PUT back with `If-Match` so a concurrent edit doesn't get
 /// silently clobbered.
 pub async fn set_contact_photo(
     client: &Client,
@@ -401,34 +471,38 @@ pub async fn set_contact_photo(
     photo: ContactPhoto,
     credentials: &Credentials,
 ) -> CaldavResult<()> {
-    let resource = resource_url_for_contact(list_url, contact_id)?;
-    let (body, etag_header_value) = fetch_vcard_body(client, &resource, credentials).await?;
-    let (_, uid) = decode_id(contact_id);
-    // Re-parse the body so we can rebuild a faithful representation
-    // of the existing contact (every property we model survives)
-    // with just the PHOTO replaced.
-    let mut existing = parse_vcard(&body, list_url.as_str(), contact_id.into(), None)?;
-    existing.has_photo = true;
-    let new_body = rebuild_vcard(uid, &existing, Some(photo));
-    put_vcard(client, &resource, &new_body, etag_header_value, credentials).await
+    put_photo(client, list_url, contact_id, Some(&photo), credentials).await
 }
 
-/// Strip the avatar without touching any other field. Same
-/// GET → rebuild → PUT shape as `set_contact_photo`, just
-/// passing `None` as the photo on the rebuild side.
+/// Strip the avatar without touching any other field.
 pub async fn delete_contact_photo(
     client: &Client,
     list_url: &Url,
     contact_id: &str,
     credentials: &Credentials,
 ) -> CaldavResult<()> {
+    put_photo(client, list_url, contact_id, None, credentials).await
+}
+
+async fn put_photo(
+    client: &Client,
+    list_url: &Url,
+    contact_id: &str,
+    photo: Option<&ContactPhoto>,
+    credentials: &Credentials,
+) -> CaldavResult<()> {
     let resource = resource_url_for_contact(list_url, contact_id)?;
     let (body, etag_header_value) = fetch_vcard_body(client, &resource, credentials).await?;
-    let (_, uid) = decode_id(contact_id);
-    let mut existing = parse_vcard(&body, list_url.as_str(), contact_id.into(), None)?;
-    existing.has_photo = false;
-    let new_body = rebuild_vcard(uid, &existing, None);
-    put_vcard(client, &resource, &new_body, etag_header_value, credentials).await
+    let mut card = Card::read(&body)?;
+    card.set_photo(photo);
+    put_vcard(
+        client,
+        &resource,
+        &card.text(),
+        etag_header_value,
+        credentials,
+    )
+    .await
 }
 
 /// Shared PUT helper for the photo-mutation paths. Adds
@@ -748,41 +822,186 @@ END:VCARD&#13;
   </d:response>
 </d:multistatus>"#;
 
-    /// Apple names the members of a group by their UID.
-    #[tokio::test]
-    async fn a_whole_group_has_the_members_it_names_by_uid() {
-        let mut server = Server::new_async().await;
-        let card = "BEGIN:VCARD\r\nVERSION:3.0\r\nUID:g1\r\nFN:Team\r\n\
-            X-ADDRESSBOOKSERVER-KIND:group\r\n\
-            X-ADDRESSBOOKSERVER-MEMBER:urn:uuid:abc@aperio\r\n\
-            X-ADDRESSBOOKSERVER-MEMBER:urn:uuid:gone\r\n\
-            MEMBER:mailto:bo@example.com\r\nEND:VCARD\r\n";
-        let mocks = [
-            ("GET", "/addressbooks/alice/main/g1.vcf", 200, card),
-            ("PROPFIND", "/addressbooks/alice/main/", 207, HREFS_RESPONSE),
-            ("REPORT", "/addressbooks/alice/main/", 207, VCARDS_RESPONSE),
-        ];
-        let mut held = Vec::new();
-        for (method, path, status, body) in mocks {
-            let mock = server
-                .mock(method, path)
-                .with_status(status)
-                .with_body(body);
-            held.push(mock.create_async().await);
-        }
-        let book = Url::parse(&format!("{}/addressbooks/alice/main/", server.url())).unwrap();
-        let id = "/addressbooks/alice/main/g1.vcf|g1".to_owned();
-        let seen = parse_vcard(card, book.as_str(), id, None).unwrap();
-        let known = |group: &Contact| -> Vec<String> {
-            let members = group.members.iter().flatten();
-            members.map(|member| member.email.clone()).collect()
+    /// A book with Ada, Bo and Di, who share an address, Cy, who has none, and a group that Apple
+    /// made: it names Cy, somebody who is not in the book, and Ada.
+    const GROUP: &str = "BEGIN:VCARD\r\nVERSION:3.0\r\nUID:G\r\nFN:Team\r\n\
+        X-ADDRESSBOOKSERVER-KIND:group\r\n\
+        X-ADDRESSBOOKSERVER-MEMBER:urn:uuid:gone\r\n\
+        X-ADDRESSBOOKSERVER-MEMBER:urn:uuid:CY\r\n\
+        X-ADDRESSBOOKSERVER-MEMBER:urn:uuid:ada\r\nEND:VCARD\r\n";
+
+    async fn book(server: &mut Server) -> (Url, Vec<mockito::Mock>) {
+        let person = |uid: &str, name: &str, mails: &[&str]| {
+            let mails: String = mails.iter().map(|it| format!("EMAIL:{it}\r\n")).collect();
+            format!("BEGIN:VCARD\r\nVERSION:3.0\r\nUID:{uid}\r\nFN:{name}\r\n{mails}END:VCARD\r\n")
         };
-        assert_eq!(known(&seen), ["bo@example.com"]);
-        let whole = whole_group(&client(), &book, &seen, &creds(&server.url())).await;
-        let whole = whole.unwrap();
-        assert_eq!(known(&whole), ["bo@example.com", "max@example.com"]);
-        let max = whole.members.unwrap().pop().unwrap();
-        assert_eq!(max.name.as_deref(), Some("Max Mustermann"));
+        let cards = [
+            ("g", GROUP.to_owned()),
+            (
+                "a",
+                person("ADA", "Ada", &["ada@example.com", "a@work.example"]),
+            ),
+            ("b", person("bo@aperio", "Bo", &["both@example.com"])),
+            ("c", person("cy", "Cy", &[])),
+            ("d", person("di", "Di", &["both@example.com"])),
+        ];
+        let listed = |with_cards: bool| {
+            let cards = cards.iter().map(|(at, card)| {
+                let card = match with_cards {
+                    true => format!("<cr:address-data>{card}</cr:address-data>"),
+                    false => String::new(),
+                };
+                format!(
+                    "<d:response><d:href>/book/{at}.vcf</d:href><d:propstat><d:prop>\
+                     <d:getetag>\"{at}\"</d:getetag>{card}</d:prop>\
+                     <d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>"
+                )
+            });
+            format!(
+                "<d:multistatus xmlns:d=\"DAV:\" xmlns:cr=\"urn:ietf:params:xml:ns:carddav\">\
+                 {}</d:multistatus>",
+                cards.collect::<String>()
+            )
+        };
+        let mut held = Vec::new();
+        for (method, with_cards) in [("PROPFIND", false), ("REPORT", true)] {
+            let mock = server.mock(method, "/book/").with_status(207);
+            held.push(mock.with_body(listed(with_cards)).create_async().await);
+        }
+        let url = Url::parse(&format!("{}/book/", server.url())).unwrap();
+        (url, held)
+    }
+
+    fn typed(name: Option<&str>, email: &str) -> GroupMember {
+        GroupMember {
+            name: name.map(Into::into),
+            email: email.into(),
+            reference: None,
+        }
+    }
+
+    fn named(name: &str, email: &str, uid: &str) -> GroupMember {
+        GroupMember {
+            reference: Some(format!("urn:uuid:{uid}")),
+            ..typed(Some(name).filter(|name| !name.is_empty()), email)
+        }
+    }
+
+    /// Apple names the members of a group by their cards. Each has the name and the first
+    /// address that stand there, and somebody unknown comes last.
+    #[tokio::test]
+    async fn a_group_has_the_members_it_names_by_their_cards() {
+        let mut server = Server::new_async().await;
+        let (url, _held) = book(&mut server).await;
+        let contacts = get_contacts(&client(), &url, &creds(&server.url())).await;
+        let contacts = contacts.unwrap();
+        let team = contacts.iter().find(|it| it.members.is_some()).unwrap();
+        let members = [
+            named("Cy", "", "CY"),
+            named("Ada", "ada@example.com", "ada"),
+            named("", "", "gone"),
+        ];
+        assert_eq!(team.members.as_deref(), Some(&members[..]));
+    }
+
+    /// Whoever was typed goes into the group by the one card with that address, or as the
+    /// address where there is none or nothing says which.
+    #[tokio::test]
+    async fn a_typed_member_is_named_by_a_card() {
+        let mut server = Server::new_async().await;
+        let (url, _held) = book(&mut server).await;
+        let creds = creds(&server.url());
+        let known = async |members: &[GroupMember], stood: &[GroupMember]| {
+            let members = members.to_vec();
+            known_members(&client(), &url, members, stood, &creds)
+                .await
+                .unwrap()
+        };
+        let ada = named("Ada", "ada@example.com", "ADA");
+        let (bo, di) = ("bo@aperio", "di");
+        let both = "both@example.com";
+        for (typed, card) in [
+            (typed(None, "A@Work.example"), ada.clone()),
+            (typed(Some("Bo"), both), named("Bo", both, bo)),
+            (typed(Some("Di"), both), named("Di", both, di)),
+            (typed(None, both), typed(None, both)),
+            (
+                typed(Some("X"), "x@example.com"),
+                typed(Some("X"), "x@example.com"),
+            ),
+        ] {
+            assert_eq!(
+                known(std::slice::from_ref(&typed), &[]).await,
+                [card],
+                "{typed:?}"
+            );
+        }
+        // Nobody twice, and who is left of two is the other.
+        let asked = [
+            named("Di", both, di),
+            typed(None, both),
+            typed(Some("Ada L."), "ada@example.com"),
+            ada.clone(),
+        ];
+        let answered = [named("Di", both, di), named("Bo", both, bo), ada.clone()];
+        assert_eq!(known(&asked, &[]).await, answered);
+        // Whom the group names by an address stays so, and the book is not read.
+        let stood = [typed(None, "ada@example.com")];
+        assert_eq!(known(&stood, &stood).await, stood);
+    }
+
+    /// A group saved under a new name keeps everybody in it, known or not.
+    #[tokio::test]
+    async fn a_renamed_group_keeps_its_members() {
+        let mut server = Server::new_async().await;
+        let (url, _held) = book(&mut server).await;
+        let creds = creds(&server.url());
+        let card = server.mock("GET", "/book/g.vcf").with_body(GROUP);
+        let _card = card.with_header("etag", "\"g\"").create_async().await;
+        let members: String = GROUP
+            .lines()
+            .filter(|it| it.contains("MEMBER"))
+            .collect::<Vec<_>>()
+            .join("\r\n");
+        let new = "X-ADDRESSBOOKSERVER-MEMBER;CN=Bo:urn:uuid:bo@aperio\r\n";
+        for (add, written) in [
+            (None, String::new()),
+            (Some(typed(Some("Bo"), "both@example.com")), new.to_owned()),
+        ] {
+            let put = server
+                .mock("PUT", "/book/g.vcf")
+                .match_header("if-match", "\"g\"")
+                .match_body(mockito::Matcher::AllOf(vec![
+                    mockito::Matcher::Regex("FN:Friends\r\n".into()),
+                    mockito::Matcher::Regex(format!(
+                        "{}\r\nREV:[^\r]*\r\n{}END",
+                        regex_of(&members),
+                        regex_of(&written)
+                    )),
+                ]))
+                .with_status(204)
+                .with_header("etag", "\"h\"")
+                .create_async()
+                .await;
+            let contacts = get_contacts(&client(), &url, &creds).await.unwrap();
+            let mut team = contacts
+                .into_iter()
+                .find(|it| it.members.is_some())
+                .unwrap();
+            team.display_name = "Friends".into();
+            // Without the version the user saw it goes over the one that was read.
+            team.etag = team.etag.filter(|_| add.is_none());
+            team.members.as_mut().unwrap().extend(add.clone());
+            let saved = update_contact(&client(), team, &creds).await.unwrap();
+            put.assert_async().await;
+            let members = saved.members.unwrap();
+            assert_eq!(members.len(), 3 + usize::from(add.is_some()));
+            assert!(members.iter().all(|it| it.reference.is_some()));
+        }
+    }
+
+    fn regex_of(text: &str) -> String {
+        text.replace('.', "\\.").replace('+', "\\+")
     }
 
     #[tokio::test]
@@ -963,11 +1182,11 @@ END:VCARD&#13;
         put.assert_async().await;
     }
 
-    /// The photo is read before a contact's PUT, which replaces the whole
-    /// resource. Read while the server is busy, nothing is sent: written
-    /// without the photo, the PUT would wipe the avatar (decision 270).
+    /// The card is read before a contact's PUT, which replaces the whole
+    /// resource. Read while the server is busy, nothing is sent: the PUT
+    /// would wipe what Aperio does not know (decision 270).
     #[tokio::test]
-    async fn a_busy_photo_read_sends_no_put() {
+    async fn a_busy_read_sends_no_put() {
         let mut server = mockito::Server::new_async().await;
         server
             .mock("GET", mockito::Matcher::Any)
@@ -980,7 +1199,7 @@ END:VCARD&#13;
             .expect(0)
             .create_async()
             .await;
-        let contact = contact_with_photo(&server);
+        let contact = anna(&server);
         let err = update_contact(&client(), contact, &creds(&server.url()))
             .await
             .unwrap_err();
@@ -996,10 +1215,10 @@ END:VCARD&#13;
     }
 
     /// The same for a read that failed in any other way: the update says why,
-    /// and the photo stays. A refused one is a sign-in failure, never the
+    /// and the card stays. A refused one is a sign-in failure, never the
     /// server turning the change down.
     #[tokio::test]
-    async fn a_failed_photo_read_sends_no_put() {
+    async fn a_failed_read_sends_no_put() {
         for (status, class) in [
             (403, cal_core::ErrorClass::Auth),
             (404, cal_core::ErrorClass::NotFound),
@@ -1016,13 +1235,9 @@ END:VCARD&#13;
                 .expect(0)
                 .create_async()
                 .await;
-            let err = update_contact(
-                &client(),
-                contact_with_photo(&server),
-                &creds(&server.url()),
-            )
-            .await
-            .unwrap_err();
+            let err = update_contact(&client(), anna(&server), &creds(&server.url()))
+                .await
+                .unwrap_err();
             assert_eq!(crate::to_write_error(err).class(), class, "{status}");
             put.assert_async().await;
         }
@@ -1061,7 +1276,7 @@ END:VCARD&#13;
             let found = created_contact_id(&client(), &url, KEY, &creds).await;
             let expected = stands.map(|stands| stands.then(|| id.clone()));
             assert_eq!(found.ok(), expected, "{status} {body}");
-            let there = contact_with_photo(&server);
+            let there = anna(&server);
             let new = NewContact {
                 key: Some(KEY.into()),
                 ..NewContact::copy_of(&there, None)
@@ -1086,16 +1301,16 @@ END:VCARD&#13;
                 .with_status(204)
                 .create_async()
                 .await;
-            server
-                .mock("GET", mockito::Matcher::Any)
-                .with_status(status)
-                .with_header("etag", "\"e2\"")
-                .create_async()
-                .await;
+            for (status, etag) in [(200, "\"e1\""), (status, "\"e2\"")] {
+                let get = server.mock("GET", mockito::Matcher::Any).expect(1);
+                let get = get.with_status(status).with_header("etag", etag);
+                get.with_body("BEGIN:VCARD\r\nFN:Anna\r\nEND:VCARD\r\n")
+                    .create_async()
+                    .await;
+            }
             let contact = Contact {
-                has_photo: false,
                 etag: Some("\"e1\"".into()),
-                ..contact_with_photo(&server)
+                ..anna(&server)
             };
             let saved = update_contact(&client(), contact, &creds(&server.url())).await;
             assert_eq!(saved.unwrap().etag.as_deref(), Some(read), "{status}");
@@ -1103,14 +1318,14 @@ END:VCARD&#13;
         }
     }
 
-    fn contact_with_photo(server: &mockito::Server) -> Contact {
+    fn anna(server: &mockito::Server) -> Contact {
         serde_json::from_value(serde_json::json!({
             "id": "/addressbooks/alice/c1.vcf|c1@aperio",
             "list_id": format!("{}/addressbooks/alice/", server.url()),
             "display_name": "Anna", "given_name": "Anna", "family_name": null,
             "organization": null, "emails": [], "phone_numbers": [], "urls": [],
             "birthday": null, "anniversary": null, "notes": null, "addresses": [],
-            "members": null, "has_photo": true,
+            "members": null, "has_photo": false,
             "created_at": "2026-05-01T00:00:00Z", "updated_at": "2026-05-01T00:00:00Z",
             "etag": null
         }))
