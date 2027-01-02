@@ -24,12 +24,14 @@
 //! UID becomes a composite task id) all round-trip. A rule that says more
 //! than Aperio reads keeps its text. Per-occurrence
 //! overrides (`EXDATE`), reminders (VALARM) and sound overrides aren't
-//! read or written for tasks.
+//! read for tasks. A save leaves them, and whatever else Aperio does not
+//! know, as they stand (`task_text`).
 
 use cal_core::{
     apply_task_extras, decode_payload, encode_payload, extras_for_task, keep_moved, moved_on,
     recurrence_needs_extras, rrule_to_task_recurrence, rule_beyond, task_recurrence_to_rrule,
     MovedFrom, NewTask, RuleDays, Task, TaskList, TaskPriority, TaskRecurrence, TaskStatus,
+    UnreadRepeat, WriteRefusal,
 };
 use chrono::{DateTime, Days, Local, NaiveDate, NaiveDateTime, NaiveTime, TimeZone, Utc};
 use icalendar::{Calendar as ICalendar, CalendarDateTime, Component, DatePerhapsTime, Todo};
@@ -46,10 +48,12 @@ use crate::calendars;
 use crate::config::Credentials;
 use crate::created::{created_under, minted_uid, put_new, Holds};
 use crate::error::{CaldavError, CaldavResult};
-use crate::events::{get_resource, urlencoding};
+use crate::events::{get_resource, seen_or_read, urlencoding};
 use crate::http::{expect_write, SendRetrying};
 // A task id has the same `{href}|{uid}` shape as an event id.
 use crate::mapping::decode_event_id as decode_id;
+use crate::task_text::{Edit, Stored};
+use crate::unread_rule::{next_turn, Next};
 use crate::xml::{parse_multistatus, ResponseEntry};
 
 const TASK_LIST_PROPFIND_BODY: &str = r#"<?xml version="1.0" encoding="utf-8"?>
@@ -291,20 +295,7 @@ pub async fn get_tasks(
         let parsed: ICalendar = ical
             .parse()
             .map_err(|err: String| CaldavError::Protocol(format!("ical: {err}")))?;
-        for comp in parsed.components {
-            if let icalendar::CalendarComponent::Todo(todo) = comp {
-                // Pass the server's actual href into the id encoder
-                // — without it, delete/update later would build a
-                // URL from the UID alone, which doesn't match how
-                // iCloud (and others) name their VTODO resources.
-                if let Some(mut task) = map_todo(&todo, list_id, Some(&entry.href), Some(&ical)) {
-                    if let Some(etag) = &entry.etag {
-                        task.etag = Some(etag.clone());
-                    }
-                    out.push(task);
-                }
-            }
-        }
+        out.extend(task_of(&parsed, &ical, list_id, &entry.href, &entry.etag));
     }
     // The full listing is the authoritative set: a parent UID it can't
     // resolve doesn't exist on the server, so it's dropped inside.
@@ -334,18 +325,29 @@ pub fn parse_task_entries(entries: &[ResponseEntry], list_id: &str) -> Vec<Task>
         let Ok(parsed) = ical.parse::<ICalendar>() else {
             continue;
         };
-        for comp in parsed.components {
-            if let icalendar::CalendarComponent::Todo(todo) = comp {
-                if let Some(mut task) = map_todo(&todo, list_id, Some(&entry.href), Some(ical)) {
-                    if let Some(etag) = &entry.etag {
-                        task.etag = Some(etag.clone());
-                    }
-                    out.push(task);
-                }
-            }
-        }
+        out.extend(task_of(&parsed, ical, list_id, &entry.href, &entry.etag));
     }
     out
+}
+
+/// The one task of a resource. What other programs wrote down of its turns beside it
+/// would stand for it once more, under the same id.
+///
+/// The server's actual href goes into the id: without it, a later delete or update would
+/// build a URL from the UID alone, which doesn't match how iCloud (and others) name their
+/// VTODO resources.
+fn task_of(
+    resource: &ICalendar,
+    text: &str,
+    list_id: &str,
+    href: &str,
+    etag: &Option<String>,
+) -> Option<Task> {
+    let task = map_todo(task_itself(resource)?, list_id, Some(href), Some(text))?;
+    Some(Task {
+        etag: etag.clone(),
+        ..task
+    })
 }
 
 pub async fn create_task(
@@ -408,6 +410,7 @@ pub async fn create_task(
         updated_at: now,
         completed_at,
         etag,
+        unread_repeat: None,
         resurface_date: new.resurface_date,
         moved_from: new.moved_from,
         series_id: new.series_id,
@@ -446,16 +449,16 @@ fn as_read_back(task: Task, body: &str) -> Task {
     }
 }
 
-/// The task itself in a resource, without a turn of it that was written down for
-/// itself.
-fn task_itself(resource: &ICalendar) -> Option<&Todo> {
-    let mut components = resource.components.iter();
-    components.find_map(|component| match component {
-        icalendar::CalendarComponent::Todo(todo) => {
-            Some(todo).filter(|todo| todo.property_value("RECURRENCE-ID").is_none())
-        }
+/// The task itself in a resource, and not a turn of it that was written down for itself,
+/// unless there is nothing else.
+pub(crate) fn task_itself(resource: &ICalendar) -> Option<&Todo> {
+    let todos = resource.components.iter().filter_map(|it| match it {
+        icalendar::CalendarComponent::Todo(todo) => Some(todo),
         _ => None,
-    })
+    });
+    let is_turn = |todo: &&Todo| todo.property_value("RECURRENCE-ID").is_some();
+    let itself = todos.clone().find(|todo| !is_turn(todo));
+    itself.or(todos.into_iter().next())
 }
 
 /// The rule in the text `rule`, a server's. `None` where it cannot be read.
@@ -491,58 +494,72 @@ fn days_around(rule: &RRule<Unvalidated>, day: NaiveDate) -> Vec<NaiveDate> {
     days.take_while(|day| *day <= last).collect()
 }
 
-/// `task` as a save writes it, and the text of its rule where the server's own says
-/// more than Aperio reads of it ([`rule_beyond`]). Only the resource has that text,
-/// so a task that repeats is read first.
+/// `task` as a save writes it over what is `stored`, the text of its rule where the
+/// server's own says more than Aperio reads of it ([`rule_beyond`]), and whether it
+/// completes a turn.
 ///
-/// One that completes a turn is on its next one: the server only keeps the rule, and
-/// whoever completes a turn moves the task on, as other clients do. An edit of a
-/// task that stands completed there already completes none.
-async fn as_it_is_written(
-    client: &Client,
-    resource: &Url,
-    task: Task,
-    credentials: &Credentials,
-) -> CaldavResult<(Task, Option<String>)> {
-    let rule = task.recurrence.as_ref();
-    let Some(rule) = rule.filter(|rule| !recurrence_needs_extras(rule)) else {
-        return Ok((task, None));
+/// Then it is on its next one: the server only keeps the rule, and whoever completes a
+/// turn moves the task on, as other clients do. An edit of a task that stands completed
+/// there already completes none. Refused where nobody can say which turn is next: done for
+/// good, the task would lose all of them.
+fn as_it_is_written(stored: &Stored<'_>, task: Task) -> CaldavResult<(Task, Option<String>, bool)> {
+    let completes =
+        task.status == TaskStatus::Completed && stored.task.status != TaskStatus::Completed;
+    let Some(rule) = task.recurrence.as_ref() else {
+        // A rule Aperio cannot read is nobody's to change here.
+        let task = Task {
+            unread_repeat: stored.task.unread_repeat.clone(),
+            ..task
+        };
+        let Some(UnreadRepeat::Rule { rrule }) = task.unread_repeat.as_ref().filter(|_| completes)
+        else {
+            return Ok((task, None, false));
+        };
+        return match next_turn(&stored.with_midnights(&task), rrule, stored.zone()) {
+            Next::Turn(next) => Ok((*next, None, true)),
+            Next::None => Ok((task, None, false)),
+            Next::Unknown => Err(CaldavError::refused(
+                WriteRefusal::UnsafeToWrite,
+                "no-next-turn",
+            )),
+        };
     };
-    let (body, _) = get_resource(client, resource, credentials).await?;
-    let parsed = body.parse::<ICalendar>().ok();
-    let there = |name| {
-        let todo = parsed.as_ref().and_then(task_itself);
-        todo.and_then(|todo| todo.property_value(name))
-    };
-    let is_done = |status: &str| status.eq_ignore_ascii_case("COMPLETED");
-    let completes = task.status == TaskStatus::Completed && !there("STATUS").is_some_and(is_done);
+    if recurrence_needs_extras(rule) {
+        return Ok((task, None, false));
+    }
+    let theirs = stored.rule();
     let next = completes.then(|| {
         let endless = TaskRecurrence {
             end: None,
             ..rule.clone()
         };
-        let theirs = there("RRULE").and_then(|theirs| rule_beyond(theirs, &endless));
-        let theirs = theirs.as_deref().and_then(read_rule);
+        let beyond = theirs
+            .as_deref()
+            .and_then(|theirs| rule_beyond(theirs, &endless));
+        let beyond = beyond.as_deref().and_then(read_rule);
         let at = task.completed_at.unwrap_or_else(Utc::now);
         let day = at.with_timezone(&Local).date_naive();
-        match theirs {
-            Some(theirs) => {
+        match beyond {
+            Some(beyond) => {
                 let days = RuleDays {
-                    after: &|day| day_after(&theirs, day),
-                    around: &|day| days_around(&theirs, day),
+                    after: &|day| day_after(&beyond, day),
+                    around: &|day| days_around(&beyond, day),
                 };
                 moved_on(&task, day, Some(&days))
             }
             None => moved_on(&task, day, None),
         }
     });
-    let task = next.flatten().unwrap_or(task);
-    let theirs = there("RRULE").zip(task.recurrence.as_ref());
-    let rule = theirs.and_then(|(theirs, rule)| rule_beyond(theirs, rule));
-    Ok((task, rule))
+    let next = next.flatten();
+    let completes_turn = next.is_some();
+    let task = next.unwrap_or(task);
+    let theirs = theirs.zip(task.recurrence.as_ref());
+    let rule = theirs.and_then(|(theirs, rule)| rule_beyond(&theirs, rule));
+    Ok((task, rule, completes_turn))
 }
 
-/// Write `task`. One that completes a turn is answered on its next one.
+/// Write `task`, and of its resource only what it says differently ([`Stored`]). One that
+/// completes a turn is answered on its next one.
 pub async fn update_task(
     client: &Client,
     task: Task,
@@ -557,14 +574,38 @@ pub async fn update_task(
     // a 404 every time. The legacy uid-only path still applies to
     // freshly-created tasks that haven't been refetched yet.
     let resource = resource_url_for_task(&list_url, &task.id)?;
-    let (task, rule) = as_it_is_written(client, &resource, task, credentials).await?;
-    let body = build_vtodo_from_task(&task, rule);
+    let (there, server_etag) = get_resource(client, &resource, credentials).await?;
+    let stored = Stored::of(&there, &task.list_id).ok_or_else(|| {
+        tracing::warn!(task_id = %task.id, "its resource holds no task Aperio can read; nothing was saved");
+        CaldavError::refused(WriteRefusal::UnsafeToWrite, "unreadable-task")
+    })?;
+    let (task, rule, completes_turn) = as_it_is_written(&stored, task)?;
+    // A parent nobody knows is shown as none, which is no wish to take it away.
+    let keeps_parent = match &stored.task.parent_id {
+        Some(uid) if task.parent_id.is_none() => {
+            let known = get_task_uid_index(client, &list_url, credentials).await?;
+            !known.contains_key(uid)
+        }
+        _ => false,
+    };
+    let edit = Edit {
+        task: &task,
+        rule,
+        completes_turn,
+        keeps_parent,
+    };
+    let Some(body) = stored.with(&edit) else {
+        return Ok(Task {
+            etag: server_etag.or(task.etag.clone()),
+            ..as_read_back(task, &there)
+        });
+    };
     let mut headers = auth_header(credentials)?;
     headers.insert(
         CONTENT_TYPE,
         HeaderValue::from_static("text/calendar; charset=utf-8"),
     );
-    if let Some(etag) = &task.etag {
+    if let Some(etag) = seen_or_read(&task.etag, &server_etag) {
         let value = HeaderValue::from_str(etag).map_err(|e| CaldavError::Config(e.to_string()))?;
         headers.insert(IF_MATCH, value);
     }
@@ -635,7 +676,7 @@ fn build_vtodo_body(
     cal.to_string()
 }
 
-fn build_vtodo_from_task(task: &Task, rule: Option<String>) -> String {
+pub(crate) fn build_vtodo_from_task(task: &Task, rule: Option<String>) -> String {
     let new = NewTask {
         keep_what_landed: false,
         assignees: Vec::new(),
@@ -665,6 +706,10 @@ fn build_vtodo_from_task(task: &Task, rule: Option<String>) -> String {
     // `map_todo`; strip the href back off so the iCal UID matches what
     // the server already stored.
     let (_, uid) = decode_id(&task.id);
+    let rule = match (&task.recurrence, &task.unread_repeat) {
+        (None, Some(UnreadRepeat::Rule { rrule })) => Some(rrule.clone()),
+        _ => rule,
+    };
     build_vtodo_body(uid, &new, task.completed_at, rule)
 }
 
@@ -729,11 +774,14 @@ fn apply_common(
     // backlog/on-demand rule (DESIGN §9.12) has no RRULE expression, so it
     // rides the X-property below instead and no RRULE is written.
     // (EXDATE / per-occurrence overrides aren't surfaced for tasks yet.)
-    if let Some(rec) = &task.recurrence {
-        if !recurrence_needs_extras(rec) {
-            let rule = rule.unwrap_or_else(|| task_recurrence_to_rrule(rec));
-            todo.add_property("RRULE", rule);
-        }
+    // A rule Aperio cannot read goes back in its own words.
+    let rule = match &task.recurrence {
+        Some(rec) if recurrence_needs_extras(rec) => None,
+        Some(rec) => Some(rule.unwrap_or_else(|| task_recurrence_to_rrule(rec))),
+        None => rule,
+    };
+    if let Some(rule) = rule {
+        todo.add_property("RRULE", rule);
     }
 
     // DESIGN §9.12: the Aperio-only fields ride an invisible `X-APERIO-EXTRAS`
@@ -770,7 +818,12 @@ fn apply_common(
 /// `raw` is the resource's raw iCalendar text when the caller has it —
 /// needed for a correct RELATED-TO read (see the comment at the
 /// extraction below); `None` falls back to the parsed component.
-fn map_todo(todo: &Todo, list_id: &str, href: Option<&str>, raw: Option<&str>) -> Option<Task> {
+pub(crate) fn map_todo(
+    todo: &Todo,
+    list_id: &str,
+    href: Option<&str>,
+    raw: Option<&str>,
+) -> Option<Task> {
     let uid_raw = todo.get_uid()?.to_string();
     // Encode the server's resource href into the id when we have it
     // (`{href}|{uid}`). This lets the write paths reach the right URL
@@ -890,12 +943,15 @@ fn map_todo(todo: &Todo, list_id: &str, href: Option<&str>, raw: Option<&str>) -
             &mut moved_from,
         );
     }
+    let rule = todo.property_value("RRULE");
+    let unread = rule.filter(|rule| recurrence.is_none() && !rule.trim().is_empty());
 
     Some(Task {
         left_out: Vec::new(),
         pending: None,
         was: None,
         original_left_in: None,
+        unread_repeat: unread.map(|rule| UnreadRepeat::Rule { rrule: rule.into() }),
         assignees: Vec::new(),
         id: uid,
         list_id: list_id.to_string(),
@@ -1105,7 +1161,7 @@ fn parse_iso_duration(raw: &str) -> Option<chrono::TimeDelta> {
 }
 
 /// Where a planned end goes when DUE is already spoken for by the deadline.
-const X_SCHEDULED_END: &str = "X-APERIO-SCHEDULED-END";
+pub(crate) const X_SCHEDULED_END: &str = "X-APERIO-SCHEDULED-END";
 
 /// Write DTSTART and DUE for a task.
 ///
@@ -2296,20 +2352,18 @@ END:VCALENDAR</c:calendar-data>
         )
     }
 
-    /// The save of `task`, and what was written: the server has it with this status and
-    /// rule when asked, and is not to be asked where that is `None`.
+    /// The save of `task` over the resource `there`, and what was written.
     async fn saved_over(
         server: &mut Server,
         task: Task,
-        there: Option<(&str, &str)>,
+        there: String,
     ) -> (CaldavResult<Task>, String) {
         let path = "/calendars/alice/tasks/w.ics";
         let read = server
             .mock("GET", path)
             .with_status(200)
             .with_header("etag", "\"v1\"")
-            .with_body(there.map(task_there).unwrap_or_default())
-            .expect(usize::from(there.is_some()))
+            .with_body(there)
             .create_async()
             .await;
         let written = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
@@ -2338,7 +2392,7 @@ END:VCALENDAR</c:calendar-data>
     async fn a_completed_turn_moves_the_task_on() {
         let mut server = Server::new_async().await;
         let task = weekly_done(&server.url(), 3);
-        let there = Some(("NEEDS-ACTION", "FREQ=WEEKLY;COUNT=3"));
+        let there = task_there(("NEEDS-ACTION", "FREQ=WEEKLY;COUNT=3"));
         let (saved, body) = saved_over(&mut server, task.clone(), there).await;
         for line in [
             "STATUS:NEEDS-ACTION",
@@ -2367,7 +2421,7 @@ END:VCALENDAR</c:calendar-data>
         for (turns, there) in [(1, "NEEDS-ACTION"), (3, "COMPLETED")] {
             let mut server = Server::new_async().await;
             let task = weekly_done(&server.url(), turns);
-            let there = Some((there, "FREQ=WEEKLY"));
+            let there = task_there((there, "FREQ=WEEKLY"));
             let (saved, body) = saved_over(&mut server, task, there).await;
             assert!(body.contains("STATUS:COMPLETED"), "{body}");
             assert!(body.contains("DTSTART;VALUE=DATE:20260803"), "{body}");
@@ -2397,8 +2451,8 @@ END:VCALENDAR</c:calendar-data>
                 recurrence: rrule_to_task_recurrence(rule),
                 ..weekly_done(&server.url(), 1)
             };
-            let there = Some(("NEEDS-ACTION", rule));
-            let (saved, body) = saved_over(&mut server, done.clone(), there).await;
+            let there = task_there(("NEEDS-ACTION", rule));
+            let (saved, body) = saved_over(&mut server, done.clone(), there.clone()).await;
             let lines = [
                 format!("DTSTART;VALUE=DATE:{day}"),
                 format!("RRULE:{}", left.unwrap_or(rule)),
@@ -2423,7 +2477,7 @@ END:VCALENDAR</c:calendar-data>
                 let mut server = Server::new_async().await;
                 let list_id = format!("{}/calendars/alice/tasks/", server.url());
                 let task = Task { list_id, ..task };
-                let (_, body) = saved_over(&mut server, task, there).await;
+                let (_, body) = saved_over(&mut server, task, there.clone()).await;
                 let line = format!("RRULE:{text}");
                 assert!(
                     body.lines().any(|l| l == line),
@@ -2432,6 +2486,106 @@ END:VCALENDAR</c:calendar-data>
                 assert!(body.contains("DTSTART;VALUE=DATE:20260803"), "{body}");
             }
         }
+    }
+
+    /// A rule that comes again within the day is none Aperio reads. The task goes to its next
+    /// turn all the same, with the rule as it stands, and one nobody can work out is not
+    /// completed: that would be for good.
+    #[tokio::test]
+    async fn a_turn_within_the_day_moves_the_task_on() {
+        let there = |rule: &str| {
+            let there = task_there(("NEEDS-ACTION", rule));
+            there.replace("DTSTART;VALUE=DATE:20260803", "DTSTART:20260803T080000")
+        };
+        let mut server = Server::new_async().await;
+        let noon = Local.with_ymd_and_hms(2026, 8, 3, 12, 30, 0).unwrap();
+        // The row does not know of the rule yet.
+        let done = Task {
+            recurrence: None,
+            deadline_date: None,
+            scheduled_time: NaiveTime::from_hms_opt(8, 0, 0),
+            completed_at: Some(noon.to_utc()),
+            ..weekly_done(&server.url(), 1)
+        };
+        let rule = "FREQ=HOURLY;INTERVAL=4;COUNT=9";
+        let (saved, body) = saved_over(&mut server, done.clone(), there(rule)).await;
+        for line in [
+            "DTSTART:20260803T120000",
+            "RRULE:FREQ=HOURLY;INTERVAL=4;COUNT=8",
+        ] {
+            assert!(
+                body.lines().any(|l| l == line),
+                "{line} is missing in\n{body}"
+            );
+        }
+        assert!(!body.contains("COMPLETED:"), "{body}");
+        let saved = saved.unwrap();
+        assert_eq!(saved.status, TaskStatus::Open);
+        assert_eq!(saved.scheduled_time, NaiveTime::from_hms_opt(12, 0, 0));
+        assert!(saved.repeats());
+
+        let mut server = Server::new_async().await;
+        let list_id = format!("{}/calendars/alice/tasks/", server.url());
+        let _read = server
+            .mock("GET", "/calendars/alice/tasks/w.ics")
+            .with_status(200)
+            .with_body(there("FREQ=SOMETIMES"))
+            .create_async()
+            .await;
+        let put = server.mock("PUT", mockito::Matcher::Any).expect(0);
+        let put = put.create_async().await;
+        let done = Task { list_id, ..done };
+        let refused = update_task(&client(), done, &creds(&server.url())).await;
+        assert!(refused.unwrap_err().to_string().contains("no-next-turn"));
+        put.assert_async().await;
+    }
+
+    /// At midnight a turn of such a rule is at a time as at any other hour, though a task
+    /// shows none there.
+    #[tokio::test]
+    async fn a_turn_at_midnight_is_followed_within_the_day() {
+        let there = task_there(("NEEDS-ACTION", "FREQ=HOURLY;INTERVAL=4"));
+        let rings = |hour| {
+            let at = Local.with_ymd_and_hms(2026, 8, 3, hour, 10, 0).unwrap();
+            let at = at.to_utc().format("%Y%m%dT%H%M%SZ");
+            format!("TRIGGER;VALUE=DATE-TIME:{at}\r\n")
+        };
+        let alarm = format!("BEGIN:VALARM\r\n{}END:VALARM\r\n", rings(0));
+        let there = there
+            .replace("DTSTART;VALUE=DATE:20260803", "DTSTART:20260803T000000")
+            .replace("INTERVAL=4\r\n", &format!("INTERVAL=4\r\n{alarm}"));
+        let mut server = Server::new_async().await;
+        let early = Local.with_ymd_and_hms(2026, 8, 3, 0, 30, 0).unwrap();
+        let done = Task {
+            recurrence: None,
+            deadline_date: None,
+            completed_at: Some(early.to_utc()),
+            ..weekly_done(&server.url(), 1)
+        };
+        assert_eq!(done.scheduled_time, None);
+        let (_, body) = saved_over(&mut server, done, there).await;
+        assert!(body.contains("DTSTART:20260803T040000"), "{body}");
+        assert!(body.contains(&rings(4)), "{body}");
+    }
+
+    /// Put on a day, it is still the deadline that says on which clock the rule runs.
+    #[tokio::test]
+    async fn the_hours_of_a_rule_are_on_the_clock_of_what_has_a_time() {
+        let there = task_there(("NEEDS-ACTION", "FREQ=HOURLY;BYHOUR=6,18"));
+        let day = "DTSTART;VALUE=DATE:20260803\r\n";
+        let there = there.replace(day, &format!("{day}DUE:20260803T060000Z\r\n"));
+        let at = |hour| Utc.with_ymd_and_hms(2026, 8, 3, hour, 0, 0).unwrap();
+        let due = at(6).with_timezone(&Local).naive_local();
+        let mut server = Server::new_async().await;
+        let done = Task {
+            recurrence: None,
+            deadline_date: Some(due.date()),
+            deadline_time: Some(due.time()),
+            completed_at: Some(at(7)),
+            ..weekly_done(&server.url(), 1)
+        };
+        let (_, body) = saved_over(&mut server, done, there).await;
+        assert!(body.contains("DUE:20260803T180000Z"), "{body}");
     }
 
     /// Such a rule names the day of a turn as well: planned for its deadline by the end,
@@ -2464,7 +2618,7 @@ END:VCALENDAR</c:calendar-data>
                 completed_at: Utc.with_ymd_and_hms(2026, 8, day, 12, 0, 0).single(),
                 ..weekly_done(&server.url(), 1)
             };
-            let there = Some(("NEEDS-ACTION", rule));
+            let there = task_there(("NEEDS-ACTION", rule));
             let (_, body) = saved_over(&mut server, done, there).await;
             for line in [
                 format!("DTSTART;VALUE=DATE:{planned}"),
@@ -2478,8 +2632,8 @@ END:VCALENDAR</c:calendar-data>
         }
     }
 
-    /// Every other save of a repeating task leaves it on its day. A task that does not
-    /// repeat, or whose rule no server knows, is not asked for.
+    /// Every other save of a repeating task leaves it on its day, and so does one of a task
+    /// that does not repeat, or whose rule no server knows.
     #[tokio::test]
     async fn an_edit_moves_no_task_on() {
         for status in [
@@ -2493,7 +2647,7 @@ END:VCALENDAR</c:calendar-data>
                 completed_at: None,
                 ..weekly_done(&server.url(), 3)
             };
-            let there = Some(("NEEDS-ACTION", "FREQ=WEEKLY;COUNT=3"));
+            let there = task_there(("NEEDS-ACTION", "FREQ=WEEKLY;COUNT=3"));
             let (saved, body) = saved_over(&mut server, task, there).await;
             assert!(body.contains("DTSTART;VALUE=DATE:20260803"), "{body}");
             assert!(body.contains("COUNT=3"), "{body}");
@@ -2506,10 +2660,106 @@ END:VCALENDAR</c:calendar-data>
             if let Some(rule) = &mut task.recurrence {
                 rule.anchor = cal_core::RecurrenceAnchor::FromCompletion;
             }
-            let (saved, body) = saved_over(&mut server, task, None).await;
+            let open = Task {
+                status: TaskStatus::Open,
+                completed_at: None,
+                ..task.clone()
+            };
+            let there = build_vtodo_from_task(&open, None);
+            let (saved, body) = saved_over(&mut server, task, there).await;
             assert!(body.contains("STATUS:COMPLETED"), "{body}");
             assert_eq!(saved.unwrap().status, TaskStatus::Completed);
         }
+    }
+
+    /// What other programs wrote down of its turns is no task of its own: under the same id
+    /// it would stand there twice, and the list could not be kept.
+    #[test]
+    fn a_resource_holds_one_task() {
+        let entry = ResponseEntry {
+            href: "/calendars/alice/tasks/w.ics".into(),
+            calendar_data: Some(task_there(("NEEDS-ACTION", "FREQ=WEEKLY"))),
+            ..Default::default()
+        };
+        let tasks = parse_task_entries(&[entry], "https://dav.example/tasks/");
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0].id, "/calendars/alice/tasks/w.ics|weekly@x");
+        assert_eq!(tasks[0].status, TaskStatus::Open);
+    }
+
+    /// A parent that is not in the list is shown as none. The save of such a task takes the
+    /// link away only where the list has that parent.
+    #[tokio::test]
+    async fn a_link_to_an_unknown_parent_stays() {
+        for (parent, stays) in [("weekly@x", false), ("elsewhere@x", true)] {
+            let mut server = Server::new_async().await;
+            let listed = task_there(("NEEDS-ACTION", "FREQ=WEEKLY"));
+            let listed = format!(
+                "<d:multistatus xmlns:d=\"DAV:\" xmlns:c=\"urn:ietf:params:xml:ns:caldav\">\
+                 <d:response><d:href>/calendars/alice/tasks/other.ics</d:href><d:propstat><d:prop>\
+                 <c:calendar-data>{listed}</c:calendar-data></d:prop>\
+                 <d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>"
+            );
+            let asked = server
+                .mock("REPORT", "/calendars/alice/tasks/")
+                .with_status(207)
+                .with_body(listed)
+                .create_async()
+                .await;
+            let task = Task {
+                recurrence: None,
+                status: TaskStatus::Open,
+                completed_at: None,
+                ..weekly_done(&server.url(), 1)
+            };
+            let there = Task {
+                title: "Before".into(),
+                parent_id: Some(parent.into()),
+                ..task.clone()
+            };
+            let there = build_vtodo_from_task(&there, None);
+            let (saved, body) = saved_over(&mut server, task, there).await;
+            assert_eq!(saved.unwrap().title, "Buy milk");
+            let link = format!("RELATED-TO:{parent}");
+            assert_eq!(body.contains(&link), stays, "{body}");
+            asked.assert_async().await;
+        }
+    }
+
+    /// A save that says nothing new is not sent: it would mail the people of a task.
+    /// Without a version of its own, one that does names the version just read.
+    #[tokio::test]
+    async fn a_save_is_guarded_by_what_was_read() {
+        let mut server = Server::new_async().await;
+        let task = Task {
+            etag: None,
+            ..weekly_done(&server.url(), 1)
+        };
+        let there = build_vtodo_from_task(&task, None);
+        let path = "/calendars/alice/tasks/w.ics";
+        let _read = server
+            .mock("GET", path)
+            .with_header("etag", "\"v7\"")
+            .with_body(there)
+            .create_async()
+            .await;
+        let put = server
+            .mock("PUT", path)
+            .match_header("if-match", "\"v7\"")
+            .with_status(204)
+            .with_header("etag", "\"v8\"")
+            .create_async()
+            .await;
+        let creds = creds(&server.url());
+        let saved = update_task(&client(), task.clone(), &creds).await.unwrap();
+        assert_eq!(saved.etag.as_deref(), Some("\"v7\""));
+        put.expect(0).assert_async().await;
+        let renamed = Task {
+            title: "Buy bread".into(),
+            ..task
+        };
+        let saved = update_task(&client(), renamed, &creds).await.unwrap();
+        assert_eq!(saved.etag.as_deref(), Some("\"v8\""));
     }
 
     /// Where the server does not say how the task stands there, nothing is written.
@@ -2806,10 +3056,13 @@ END:VCALENDAR</c:calendar-data>
     /// never a busy provider, which would say nothing was changed (P24).
     #[tokio::test]
     async fn a_429_to_a_replayed_task_put_is_unsure() {
-        let base = crate::http::first_attempt_lost_then(
-            b"HTTP/1.1 429 Too Many Requests\r\nretry-after: 30\r\ncontent-length: 0\r\n\r\n",
-        )
-        .await;
+        let there = task_there(("NEEDS-ACTION", "FREQ=WEEKLY"));
+        let read = format!(
+            "HTTP/1.1 200 OK\r\nconnection: close\r\ncontent-length: {}\r\n\r\n{there}",
+            there.len()
+        );
+        let busy = "HTTP/1.1 429 Too Many Requests\r\nretry-after: 30\r\ncontent-length: 0\r\n\r\n";
+        let base = crate::http::answers([Some(read), None, Some(busy.into())]).await;
         let task: Task = serde_json::from_value(serde_json::json!({
             "id": "t1@aperio", "list_id": format!("{base}/calendars/alice/tasks/"),
             "title": "Buy milk", "description": null, "status": "open",

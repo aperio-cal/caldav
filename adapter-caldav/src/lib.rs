@@ -20,15 +20,17 @@ pub mod freebusy;
 mod http;
 // The iCalendar mapping is shared with the iCal feeds and Exchange
 // (`ical-mapping`); its modules keep their old paths here.
-use ical_mapping::ical_raw;
 use ical_mapping::zone_definitions;
+use ical_mapping::{foreign_parts, ical_raw};
 pub use ical_mapping::{identity, mapping};
 mod scheduling;
 
 use identity::OwnIdentity;
 use scheduling::WriteCtx;
 pub mod sync;
+mod task_text;
 pub mod tasks;
+mod unread_rule;
 pub mod vcard;
 mod xml;
 

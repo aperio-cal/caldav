@@ -13,7 +13,9 @@
 //! ID/etag tracking concern (completed_at vs start_utc).
 
 use cal_core::series_cut::LastSlot;
-use cal_core::{AttendeeStatus, DateRange, Event, NewEvent};
+use cal_core::{
+    device_zone, same_slot, AttendeeStatus, DateRange, Event, MovedOccurrence, NewEvent, Zone,
+};
 use chrono::{DateTime, Datelike, Utc};
 use reqwest::{
     header::{HeaderName, HeaderValue, ACCEPT, CONTENT_TYPE, ETAG, IF_MATCH, IF_NONE_MATCH},
@@ -26,6 +28,7 @@ use crate::auth::auth_header;
 use crate::config::Credentials;
 use crate::created::{created_under, minted_uid, stands_after_all, Holds};
 use crate::error::{CaldavError, CaldavResult};
+use crate::foreign_parts::{Carry, ForeignParts};
 use crate::http::SendRetrying;
 use crate::ical_raw::{
     component_lines, component_ranges, fold, insert_after_head, insert_before_end, line_ending,
@@ -33,20 +36,22 @@ use crate::ical_raw::{
 };
 use crate::identity::OwnIdentity;
 use crate::mapping::{
-    decode_event_id, dtstart_form, event_to_ical_preserving, format_utc_compact,
-    mint_recurrence_id, new_event_to_ical, override_recurrence_id, override_to_vevent,
+    decode_event_id, event_to_ical_preserving, format_utc_compact, mint_recurrence_id,
+    new_event_to_ical, occurrence_line, override_recurrence_id, override_to_vevent,
     parse_calendar_data_as, parse_calendar_data_on, same_calendar_user, series_years,
-    strip_mailto_scheme, with_definitions_spanning, PriorAlarms, SlotForm, SlotRefusal,
+    strip_mailto_scheme, time_form, with_definitions_spanning, PriorAlarms, SlotForm, SlotRefusal,
 };
 use crate::scheduling::{
     apply_to_block, attendee_copy, attendee_line, invitees_of, plan_block,
     unscheduled_attendee_line, PeopleChange, WriteCtx,
 };
 use crate::xml::{parse_multistatus, ResponseEntry};
-use crate::zone_definitions::ZoneDefinitions;
+use crate::zone_definitions::{self, ZoneDefinitions};
 use cal_core::attendee::same_address;
 use cal_core::event_diff::changed_fields;
 use cal_core::invitation::{reply_only_verdict, ReplyOnlyVerdict};
+use cal_core::occurrence_moves::times_along;
+use cal_core::series_times::EventTimes;
 use cal_core::{Reminder, ReminderKind, WriteRefusal};
 use std::ops::{Range, RangeInclusive};
 
@@ -285,7 +290,7 @@ pub async fn create_event(
         send_invitations: false,
         truncate_tail_overrides: false,
         accepts_exception_loss: false,
-        occurrence_shift_minutes: None,
+        moved_occurrences: Vec::new(),
         deletions_not_restored: Vec::new(),
         deletions_left: Vec::new(),
         last_look_error: None,
@@ -473,7 +478,7 @@ fn new_event_body(id: &str, event: &NewEvent, ctx: &WriteCtx) -> CaldavResult<Ne
 /// own.
 ///
 /// Each names its occurrence in the form of the series' own DTSTART
-/// ([`recurrence_id_at`]). One that cannot be named refuses the create before
+/// ([`line_at`]). One that cannot be named refuses the create before
 /// anything is sent: left out, it would be back at its usual time, and the
 /// surface asked about none.
 fn with_changed_occurrences(
@@ -510,7 +515,8 @@ fn with_changed_occurrences(
             .flatten()
             .map(|(_, slot)| slot)
             .ok_or_else(|| refused("no-slot"))?;
-        let recurrence_id = recurrence_id_at(&series[master.clone()], slot, ending, &zones)
+        let line = ("RECURRENCE-ID", "DTSTART");
+        let recurrence_id = line_at(line, &series[master.clone()], slot, ending, &zones)
             .map_err(|why| refused(slot_refusal(&why)))?;
         let rendered = override_to_vevent(
             row,
@@ -596,13 +602,24 @@ fn splice_into_vevent(vcal: &str, lines: &str) -> String {
     )
 }
 
+/// `vcal` with `parts` in its first VEVENT, which `body` has there, and with the
+/// zones those name.
+fn with_foreign_parts(vcal: String, parts: &ForeignParts, body: &str) -> String {
+    let Some(range) = component_ranges(&vcal, "VEVENT").into_iter().next() else {
+        return vcal;
+    };
+    let vevent = parts.put_into(&vcal[range.clone()]);
+    let vcal = format!("{}{vevent}{}", &vcal[..range.start], &vcal[range.end..]);
+    with_missing_vtimezones(vcal, &parts.zones(body))
+}
+
 /// Update an existing event.
 ///
 /// Every update reads the server's copy of the resource first and writes the
 /// whole resource back: the event rebuilt from core fields, with its alarms
-/// kept ([`PriorAlarms`]) and its meeting lines carried through as the
-/// server's own text (`crate::scheduling`), and every other component byte
-/// for byte. A read that fails refuses the save: without the copy, the PUT
+/// kept ([`PriorAlarms`]) and its meeting lines (`crate::scheduling`) and
+/// whatever Aperio does not know ([`ForeignParts`]) carried through as the
+/// server's own text, and every other component byte for byte. A read that fails refuses the save: without the copy, the PUT
 /// would drop what it cannot see, a meeting's guests above all. A save that
 /// would change nothing the server stores is not sent: on a scheduling
 /// server it would mail every guest.
@@ -614,9 +631,9 @@ fn splice_into_vevent(vcal: &str, lines: &str) -> String {
 /// and nothing else, see `update_override`. "This and all following"
 /// (`truncate_tail_overrides`) drops the overrides behind the series' new end.
 /// A series made single ([`Event::clear_recurrence`], decision 280) drops
-/// every override. A series moved onto another zone
-/// ([`Event::occurrence_shift_minutes`], 95a) moves each override to its
-/// occurrence's new slot, see `merge_with_overrides`.
+/// every override. A series that moved takes each override along to where its
+/// occurrence stands now ([`Event::moved_occurrences`]), see
+/// `merge_with_overrides`.
 pub async fn update_event(
     client: &Client,
     event: Event,
@@ -739,24 +756,13 @@ async fn update_master(
             "a changed occurrence has guests the series does not, and taking the ORGANIZER away would cancel it for them",
         ));
     }
-    if goes.is_none()
-        && plan.change == PeopleChange::Keep
-        && changed_fields(&event, &master.event).is_empty()
-    {
+    let changed = changed_fields(&event, &master.event);
+    if goes.is_none() && plan.change == PeopleChange::Keep && changed.is_empty() {
         return Ok(Event {
             etag: server_etag.or(event.etag.clone()),
             ..event
         });
     }
-    // A zone change moved every occurrence by one wall shift (95a): each
-    // changed occurrence goes to its occurrence's new slot, mapped from the
-    // server's own copy of the series.
-    let moves = override_slot_moves(&master.event, &event, &blocks).ok_or_else(|| {
-        refused(
-            "override-slot",
-            "the changed occurrences cannot be moved with the series",
-        )
-    })?;
     // The master's zone definitions serve every block of the resource, the
     // series' own years included (L4): the server keeps ours for its zones
     // (`with_missing_vtimezones` adds only the ones the master lacks), and a
@@ -770,16 +776,14 @@ async fn update_master(
         ),
         &plan.lines,
     );
+    let foreign = ForeignParts::of(&body[master.range.clone()], &changed, Carry::SameEvent);
+    let master_vcal = with_foreign_parts(master_vcal, &foreign, &body);
     let new_body = merge_with_overrides(
         &body,
         &master_vcal,
         cal_url.as_str(),
         |rid| !goes.is_some_and(|goes| goes.include(rid)),
-        |rid| {
-            moves
-                .iter()
-                .find_map(|(from, to)| (*from == rid).then_some(*to))
-        },
+        |block, rid| Along::of(block, rid, &master.event, &event),
         |block| apply_to_block(block, &plan.change),
     )
     .map_err(|why| match why {
@@ -1238,7 +1242,8 @@ async fn update_override(
     {
         return Err(refused("would-invite"));
     }
-    if plan.change == PeopleChange::Keep && changed_fields(&event, &block.event).is_empty() {
+    let changed = changed_fields(&event, &block.event);
+    if plan.change == PeopleChange::Keep && changed.is_empty() {
         return Ok(Event {
             etag: server_etag.or(event.etag.clone()),
             ..event
@@ -1253,15 +1258,16 @@ async fn update_override(
         PriorAlarms::read_occurrence(&body, slot),
         resource_years(&blocks, &event),
     );
+    let foreign = ForeignParts::of(server_block, &changed, Carry::SameEvent);
+    let vevent = insert_after_head(&foreign.put_into(&rendered.vevent), &plan.lines);
     // The block names its own zones (T9): each one the resource does not
     // define yet gets its definition, built to serve every block of it, and
     // one it defines keeps the server's.
     let new_body = with_apples_silent_alarm(
         with_missing_vtimezones(
             format!(
-                "{}{}{}",
+                "{}{vevent}{}",
                 &body[..block.range.start],
-                insert_after_head(&rendered.vevent, &plan.lines),
                 &body[block.range.end..]
             ),
             &rendered.vtimezones,
@@ -1356,11 +1362,12 @@ async fn mint_override(
         PriorAlarms::default(),
         resource_years(blocks, &event),
     );
+    // It is as free and as private as its series.
+    let changed = changed_fields(&event, &master.event);
+    let foreign = ForeignParts::of(master_block, &changed, Carry::NewOccurrence);
+    let vevent = insert_after_head(&foreign.put_into(&rendered.vevent), &plan.lines);
     let new_body = with_apples_silent_alarm(
-        with_missing_vtimezones(
-            insert_before_end(body, &insert_after_head(&rendered.vevent, &plan.lines)),
-            &rendered.vtimezones,
-        ),
+        with_missing_vtimezones(insert_before_end(body, &vevent), &rendered.vtimezones),
         ctx,
     );
     let if_match = seen_or_read(&event.etag, &server_etag);
@@ -1526,114 +1533,97 @@ fn vevent_blocks(body: &str, calendar_id: &str, own: &OwnIdentity) -> Option<Vec
 /// The RECURRENCE-ID property of one VEVENT block, as the block spells it:
 /// the property line, its folded continuation lines and their line endings.
 fn recurrence_id_lines(block: &str) -> Option<String> {
-    recurrence_id_range(block).map(|range| block[range].to_string())
+    let lines = component_lines(block);
+    let line = lines.iter().find(|line| line.name == "RECURRENCE-ID")?;
+    Some(block[line.range.clone()].to_string())
 }
 
-/// Where [`recurrence_id_lines`] stands in `block`.
-fn recurrence_id_range(block: &str) -> Option<Range<usize>> {
-    let mut found: Option<Range<usize>> = None;
-    let mut offset = 0;
-    for line in block.split_inclusive('\n') {
-        let at = offset;
-        offset += line.len();
-        // A continuation line starts with a space or a tab (RFC 5545 §3.1).
-        let continued = line.starts_with(' ') || line.starts_with('\t');
-        if let Some(range) = found.as_mut() {
-            if !continued {
-                break;
-            }
-            range.end = offset;
-            continue;
-        }
-        let name = line
-            .split([';', ':'])
-            .next()
-            .unwrap_or("")
-            .trim_end_matches(['\r', '\n']);
-        if !continued && name.eq_ignore_ascii_case("RECURRENCE-ID") {
-            found = Some(at..offset);
-        }
+/// The zone of this device, whose midnights the days of an all-day event are.
+fn here() -> Zone {
+    device_zone(zone_definitions::device_zone())
+}
+
+/// Where an override goes with its series.
+struct Along {
+    /// The slot it stands in for now, where that changed or is named another way.
+    slot: Option<DateTime<Utc>>,
+    /// When it takes place, where the series says when.
+    times: Option<EventTimes>,
+}
+
+impl Along {
+    /// What the edit says of `block`, the override at `rid`, as the series `was`
+    /// becomes `now`.
+    fn of(block: &Event, rid: DateTime<Utc>, was: &Event, now: &Event) -> Option<Self> {
+        let named = |it: &&MovedOccurrence| same_slot(it.from, rid, was.all_day);
+        let to = now.moved_occurrences.iter().find(named)?.to;
+        let stays = same_slot(rid, to, was.all_day) && was.all_day == now.all_day;
+        Some(Self {
+            slot: (!stays).then_some(to),
+            times: times_along(block, (was, rid), (now, to), here()),
+        })
     }
-    found
 }
 
-/// Where each changed occurrence of the series stands once `edit` is
-/// written, as (old slot, new slot) pairs: empty unless the edit says its
-/// occurrences moved ([`Event::occurrence_shift_minutes`], 95a). The slots
-/// are those of every override in `blocks`, mapped by the core
-/// ([`cal_core::moved_slots`]) from `server`, the series as the server
-/// stores it now, onto the edit's zone: matched to their occurrence as an
-/// exception is, never by position. A slot that names no occurrence, or does
-/// not move, is left out and keeps its line. `None` when the core cannot map
-/// at all (a shift no clock can hold); the caller then writes nothing.
-fn override_slot_moves(
-    server: &Event,
-    edit: &Event,
-    blocks: &[VeventBlock],
-) -> Option<Vec<(DateTime<Utc>, DateTime<Utc>)>> {
-    let Some(moved_minutes) = edit.occurrence_shift_minutes else {
-        return Some(Vec::new());
-    };
-    let (Some(stored), Some(_)) = (&server.recurrence, &edit.recurrence) else {
-        return Some(Vec::new());
-    };
-    let slots: Vec<String> = blocks
-        .iter()
-        .filter_map(|b| override_recurrence_id(&b.event.id))
-        .map(|slot| slot.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
-        .collect();
-    if slots.is_empty() {
-        return Some(Vec::new());
-    }
-    let question = cal_core::SlotMoveQuestion {
-        rrule: stored.rrule.clone(),
-        start: server
-            .start
-            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
-        from_tzid: server.tzid.clone(),
-        to_tzid: edit.tzid.clone(),
-        // CalDAV ends a series at an instant (`UNTIL` with a time).
-        ends_by_date: false,
-        moved_minutes,
-        slots,
-    };
-    let instant = |text: &str| {
-        DateTime::parse_from_rfc3339(text)
-            .ok()
-            .map(|at| at.with_timezone(&Utc))
-    };
-    cal_core::moved_slots(&question)?
-        .into_iter()
-        .map(|moved| Some((instant(&moved.from)?, instant(&moved.to)?)))
-        .collect()
-}
-
-/// The `RECURRENCE-ID` line for an override written with its series: one a
-/// move of the series carries to `slot` (95a), or one a new series brings. In
-/// the form the master's `DTSTART` uses, folded with `ending`. Where that
-/// form is a zone and `slot` falls in the hour the zone repeats (the autumn
-/// overlap), its wall time would name two instants: the line then names the
-/// slot in UTC, which RFC 5545 allows beside a zoned `DTSTART` and which
-/// reads back exactly. Refused where the slot cannot be named at all (no
-/// start, a zone neither this build nor `zones`, the master's own
-/// definitions, define in full).
-fn recurrence_id_at(
+/// The line `name` of an override, for the instant `at`: as `master_block`, its
+/// series as it is written, has its line `like`, folded with `ending`. Where that
+/// form is a zone and `at` falls in the hour the zone repeats (the autumn overlap),
+/// its wall time would name two instants: the line then names it in UTC, which RFC
+/// 5545 allows beside a zoned `DTSTART` and which reads back exactly. Refused where
+/// it cannot be named at all (no such line, a zone neither this build nor `zones`,
+/// the series' own definitions, define in full).
+fn line_at(
+    (name, like): (&str, &str),
     master_block: &str,
-    slot: DateTime<Utc>,
+    at: DateTime<Utc>,
     ending: &str,
     zones: &ZoneDefinitions,
 ) -> Result<String, SlotRefusal> {
-    match mint_recurrence_id(master_block, slot, ending, zones) {
+    match occurrence_line((name, like), master_block, at, ending, zones) {
         Err(SlotRefusal::AmbiguousLocalTime)
-            if matches!(dtstart_form(master_block), Some(SlotForm::Zoned(_))) =>
+            if matches!(time_form(master_block, like), Some(SlotForm::Zoned(_))) =>
         {
-            Ok(fold(
-                &format!("RECURRENCE-ID:{}", format_utc_compact(slot)),
-                ending,
-            ))
+            Ok(fold(&format!("{name}:{}", format_utc_compact(at)), ending))
         }
-        minted => minted,
+        line => line,
     }
+}
+
+/// `raw`, an override, as it goes `along` with the series in `master_block`. Every
+/// line but those that say where it stands and when it takes place stays as it is.
+fn taken_along(
+    raw: &str,
+    along: &Along,
+    master_block: &str,
+    zones: &ZoneDefinitions,
+) -> Result<String, SlotRefusal> {
+    let ending = line_ending(raw);
+    let line = |name, like, at| line_at((name, like), master_block, at, ending, zones);
+    let slot = along.slot.map(|at| line("RECURRENCE-ID", "DTSTART", at));
+    let slot = slot.transpose()?;
+    let times = along.times.map(|EventTimes { start, end }| {
+        let (start, end) = (
+            line("DTSTART", "DTSTART", start)?,
+            line("DTEND", "DTEND", end)?,
+        );
+        Ok(start + &end)
+    });
+    let times = times.transpose()?;
+    let mut out = String::with_capacity(raw.len());
+    let mut from = 0;
+    for line in component_lines(raw) {
+        let new = match (line.name.as_str(), &slot, &times) {
+            ("RECURRENCE-ID", Some(slot), _) => slot.as_str(),
+            ("DTSTART", _, Some(times)) => times,
+            ("DTEND" | "DURATION" | "X-MICROSOFT-CDO-ALLDAYEVENT", _, Some(_)) => "",
+            _ => continue,
+        };
+        out.push_str(&raw[from..line.range.start]);
+        out.push_str(new);
+        from = line.range.end;
+    }
+    out.push_str(&raw[from..]);
+    Ok(out)
 }
 
 /// Why [`merge_with_overrides`] built no resource.
@@ -1654,14 +1644,14 @@ enum MergeRefusal {
 /// keeps the overrides up to its cutoff; `transform` carries a change to the
 /// meeting's guests into every occurrence (see `scheduling::apply_to_block`).
 ///
-/// An override whose slot `rekey` maps to another (its series moved onto a
-/// new clock, 95a) gets a new `RECURRENCE-ID` line naming that slot in the
-/// new master's form (see [`recurrence_id_at`]); its own `DTSTART` and
-/// `DTEND` keep their instants. `keep` sees the slot as the server has it.
+/// An override that goes `along` with its series gets new lines in the new
+/// master's form (see [`taken_along`]): the `RECURRENCE-ID` of its new slot, and
+/// where it had no time of its own, the series' time. `keep` sees the slot as
+/// the server has it.
 ///
 /// Overrides are identified from the MAPPED events (so a `TZID`/all-day
 /// RECURRENCE-ID is zone-resolved correctly) but their raw VEVENT text is kept
-/// byte-for-byte apart from what `rekey` and `transform` change, so
+/// byte-for-byte apart from what `along` and `transform` change, so
 /// per-instance edits / VALARMs / X-props survive intact. A kept override may
 /// name a zone the new master does not, so every VTIMEZONE of `body` that
 /// `master_vcal` lacks comes along with them, byte-for-byte too: a moved
@@ -1673,7 +1663,7 @@ fn merge_with_overrides(
     master_vcal: &str,
     calendar_id: &str,
     keep: impl Fn(DateTime<Utc>) -> bool,
-    rekey: impl Fn(DateTime<Utc>) -> Option<DateTime<Utc>>,
+    along: impl Fn(&Event, DateTime<Utc>) -> Option<Along>,
     transform: impl Fn(&str) -> String,
 ) -> Result<String, MergeRefusal> {
     // Only the RECURRENCE-IDs matter here, not who organizes.
@@ -1697,19 +1687,16 @@ fn merge_with_overrides(
             continue;
         }
         let raw = &body[b.range.clone()];
-        let block = match rekey(rid) {
-            None => {
-                slots.push(rid);
-                raw.to_string()
-            }
-            Some(slot) => {
-                let lines = recurrence_id_range(raw).ok_or(MergeRefusal::OverrideSlot)?;
+        let along = along(&b.event, rid);
+        let slot = along.as_ref().and_then(|along| along.slot);
+        moved_any |= slot.is_some();
+        slots.push(slot.unwrap_or(rid));
+        let block = match along {
+            None => raw.to_string(),
+            Some(along) => {
                 let master_block = new_master.ok_or(MergeRefusal::OverrideSlot)?;
-                let line = recurrence_id_at(master_block, slot, line_ending(raw), &master_zones)
-                    .map_err(|_| MergeRefusal::OverrideSlot)?;
-                slots.push(slot);
-                moved_any = true;
-                format!("{}{}{}", &raw[..lines.start], line, &raw[lines.end..])
+                taken_along(raw, &along, master_block, &master_zones)
+                    .map_err(|_| MergeRefusal::OverrideSlot)?
             }
         };
         kept.push(transform(&block));
@@ -2050,7 +2037,7 @@ fn exdate_line(master: &str, occurrence: DateTime<Utc>) -> String {
 }
 
 /// `body` with each range replaced by its text. The ranges must not overlap.
-fn replace_ranges(body: &str, mut edits: Vec<(Range<usize>, String)>) -> String {
+pub(crate) fn replace_ranges(body: &str, mut edits: Vec<(Range<usize>, String)>) -> String {
     edits.sort_by_key(|(range, _)| range.start);
     let mut out = String::with_capacity(body.len());
     let mut from = 0;
@@ -2479,6 +2466,7 @@ mod tests {
     // Only the tests still call the preservation-free renderer directly.
     use crate::config::{AuthKind, CaldavAccountConfig};
     use crate::mapping::event_to_ical;
+    use cal_core::occurrence_moves::{occurrences_along, SeriesMove};
     use cal_core::EventRecurrence;
     use chrono::{Local, TimeZone};
     use mockito::Server;
@@ -4140,7 +4128,7 @@ END:VCALENDAR\r
             send_invitations: false,
             truncate_tail_overrides: false,
             accepts_exception_loss: false,
-            occurrence_shift_minutes: None,
+            moved_occurrences: Vec::new(),
             deletions_not_restored: Vec::new(),
             deletions_left: Vec::new(),
             last_look_error: None,
@@ -5856,7 +5844,7 @@ DTEND:20260817T103000Z\r\nSUMMARY:Moved tail\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
             send_invitations: false,
             truncate_tail_overrides: true,
             accepts_exception_loss: false,
-            occurrence_shift_minutes: None,
+            moved_occurrences: Vec::new(),
             deletions_not_restored: Vec::new(),
             deletions_left: Vec::new(),
             last_look_error: None,
@@ -5878,7 +5866,7 @@ DTEND:20260817T103000Z\r\nSUMMARY:Moved tail\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
             &master_vcal,
             "https://example.com/cal/",
             |rid| !last.is_before(rid),
-            |_| None,
+            |_, _| None,
             str::to_string,
         )
         .expect("body parses cleanly");
@@ -5938,7 +5926,7 @@ BEGIN:VEVENT\r\nDTSTART:20260803T090000Z\r\nSUMMARY:No UID\r\nEND:VEVENT\r\nEND:
                 "MASTER",
                 "https://example.com/cal/",
                 |rid| rid <= until,
-                |_| None,
+                |_, _| None,
                 str::to_string,
             ),
             Err(MergeRefusal::Unreadable),
@@ -6786,7 +6774,29 @@ END:VCALENDAR\r\n";
         ));
         master.tzid = Some("Europe/Berlin".into());
         master.end_tzid = master.tzid.clone();
-        master.occurrence_shift_minutes = Some(-1380);
+        move_occurrences(LOST_ZONE_BODY, master, Some(-1380));
+    }
+
+    /// What the core says of the changed occurrences of `body`, whose series became
+    /// `now`: on another clock each moved by `minutes` of that.
+    fn move_occurrences(body: &str, now: &mut Event, minutes: Option<i64>) {
+        let blocks = vevent_blocks(body, &now.calendar_id, &OwnIdentity::default()).unwrap();
+        let rows: Vec<Event> = blocks.into_iter().map(|block| block.event).collect();
+        let was = rows.iter().find(|row| row.recurrence.is_some()).unwrap();
+        let moved = SeriesMove {
+            was,
+            on_clock: if minutes.is_some() { now } else { was },
+            minutes,
+            now,
+            cut: if minutes.is_some() {
+                now.start
+            } else {
+                was.start
+            },
+            whole: true,
+            ends_by_date: false,
+        };
+        now.moved_occurrences = occurrences_along(&moved, &rows, here());
     }
 
     /// The block of `body` holding `marker`, with its RECURRENCE-ID line
@@ -6882,7 +6892,7 @@ END:VCALENDAR\r\n";
             ));
             master.tzid = Some("Europe/Berlin".into());
             master.end_tzid = master.tzid.clone();
-            master.occurrence_shift_minutes = Some(60);
+            move_occurrences(LOST_ZONE_BODY, master, Some(60));
         })
         .await;
         assert!(
@@ -6915,7 +6925,7 @@ END:VCALENDAR\r\n";
     async fn without_a_shift_every_override_keeps_its_slot() {
         let sent = sent_after(LOST_ZONE_BODY, |master| {
             berlin_as_the_rule_says(master);
-            master.occurrence_shift_minutes = None;
+            master.moved_occurrences.clear();
         })
         .await;
         for marker in [
@@ -6942,7 +6952,7 @@ END:VCALENDAR\r\n";
             ));
             master.tzid = Some("America/New_York".into());
             master.end_tzid = master.tzid.clone();
-            master.occurrence_shift_minutes = Some(0);
+            move_occurrences(SERIES_BODY, master, Some(0));
         })
         .await;
         assert!(
@@ -6971,6 +6981,122 @@ END:VCALENDAR\r\n";
         );
     }
 
+    /// The series from Monday 09:00 to Tuesday 10:00, an hour long now. The one that was
+    /// moved on its own keeps its time; the one that got another title takes place when
+    /// the series does. What else they say stays, byte for byte.
+    #[tokio::test]
+    async fn a_moved_series_takes_its_changed_occurrences_along() {
+        let sent = sent_after(SERIES_BODY, |master| {
+            master.start = Utc.with_ymd_and_hms(2026, 6, 9, 8, 0, 0).unwrap();
+            master.end = master.start + chrono::Duration::hours(1);
+            master.recurrence = Some(EventRecurrence::new(
+                "FREQ=WEEKLY;BYDAY=TU".into(),
+                Vec::new(),
+            ));
+            move_occurrences(SERIES_BODY, master, None);
+        })
+        .await;
+        let moved = rekeyed(
+            SERIES_BODY,
+            "SUMMARY:Moved far",
+            "RECURRENCE-ID;TZID=Europe/Berlin:20260615T090000\r\n",
+            "RECURRENCE-ID;TZID=Europe/Berlin:20260616T100000\r\n",
+        );
+        assert!(sent.contains(&moved), "{sent}");
+        let retitled = "BEGIN:VEVENT\r\nUID:series-1\r\n\
+RECURRENCE-ID;TZID=Europe/Berlin:20260623T100000\r\n\
+DTSTART;TZID=Europe/Berlin:20260623T100000\r\nDTEND;TZID=Europe/Berlin:20260623T110000\r\n\
+SUMMARY:Retitled\r\nX-CUSTOM-PROP:kept byte for byte\r\nEND:VEVENT\r\n";
+        assert!(sent.contains(retitled), "{sent}");
+        assert_eq!(sent.matches("BEGIN:VEVENT").count(), 3, "{sent}");
+        assert!(
+            sent.contains("X-APPLE-TRAVEL-ADVISORY-BEHAVIOR:AUTOMATIC\r\n"),
+            "{sent}"
+        );
+    }
+
+    /// A series made all-day names its occurrences by their days.
+    #[tokio::test]
+    async fn the_occurrences_of_a_series_made_all_day_are_named_by_the_day() {
+        let sent = sent_after(SERIES_BODY, |master| {
+            let midnight = |day| Local.with_ymd_and_hms(2026, 6, day, 0, 0, 0).unwrap();
+            master.start = midnight(8).with_timezone(&Utc);
+            master.end = midnight(9).with_timezone(&Utc);
+            master.all_day = true;
+            (master.tzid, master.end_tzid) = (None, None);
+            move_occurrences(SERIES_BODY, master, None);
+        })
+        .await;
+        let moved = rekeyed(
+            SERIES_BODY,
+            "SUMMARY:Moved far",
+            "RECURRENCE-ID;TZID=Europe/Berlin:20260615T090000\r\n",
+            "RECURRENCE-ID;VALUE=DATE:20260615\r\n",
+        );
+        assert!(sent.contains(&moved), "{sent}");
+        let retitled = "RECURRENCE-ID;VALUE=DATE:20260622\r\n\
+DTSTART;VALUE=DATE:20260622\r\nDTEND;VALUE=DATE:20260623\r\nSUMMARY:Retitled\r\n";
+        assert!(sent.contains(retitled), "{sent}");
+    }
+
+    /// What Aperio does not know of an event goes back with every save of it: that it
+    /// leaves the time free, that it is private, the app that made it. What tells more of
+    /// the old place goes with that place. One occurrence says it like its series.
+    #[tokio::test]
+    async fn a_save_keeps_what_aperio_does_not_know() {
+        const BODY: &str = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\n\
+BEGIN:VEVENT\r\nUID:series-1\r\nCREATED:20260101T000000Z\r\n\
+DTSTART:20260608T070000Z\r\nDTEND:20260608T073000Z\r\nRRULE:FREQ=WEEKLY;BYDAY=MO\r\n\
+SUMMARY:Weekly sync\r\nLOCATION:Hall\r\n\
+TRANSP:TRANSPARENT\r\nCLASS:PRIVATE\r\nX-APPLE-CREATOR-IDENTITY:com.apple.mobilecal\r\n\
+X-APPLE-STRUCTURED-LOCATION;VALUE=URI;X-TITLE=Hall:geo:52.5,13.4\r\nEND:VEVENT\r\n\
+BEGIN:VEVENT\r\nUID:series-1\r\nRECURRENCE-ID:20260615T070000Z\r\n\
+DTSTART:20260615T070000Z\r\nDTEND:20260615T073000Z\r\nSUMMARY:Free\r\n\
+TRANSP:OPAQUE\r\nEND:VEVENT\r\n\
+END:VCALENDAR\r\n";
+        let own = [
+            "CREATED:20260101T000000Z\r\n",
+            "TRANSP:TRANSPARENT\r\n",
+            "CLASS:PRIVATE\r\n",
+            "X-APPLE-CREATOR-IDENTITY:com.apple.mobilecal\r\n",
+        ];
+        let sent = sent_after(BODY, |master| master.title = "Weekly".into()).await;
+        let master = block_of(&sent, "SUMMARY:Weekly\r\n");
+        for line in own {
+            assert_eq!(master.matches(line).count(), 1, "{line} in {master}");
+        }
+        assert!(master.contains("X-APPLE-STRUCTURED-LOCATION"), "{master}");
+
+        let sent = sent_after(BODY, |master| master.location = Some("Room 2".into())).await;
+        let master = block_of(&sent, "LOCATION:Room 2\r\n");
+        assert!(!master.contains("STRUCTURED"), "{master}");
+        assert!(master.contains(own[1]), "{master}");
+
+        let occurrence = |slot: &str| {
+            let slot = format!("/calendars/alice/work/series.ics|series-1::rid::{slot}");
+            move |event: &mut Event| {
+                event.id = slot;
+                event.title = "Only this one".into();
+                event.recurrence = None;
+            }
+        };
+        let sent = sent_after(BODY, occurrence("2026-06-15T07:00:00Z")).await;
+        let block = block_of(&sent, "SUMMARY:Only this one");
+        assert!(block.contains("TRANSP:OPAQUE\r\n"), "{block}");
+        assert!(!block.contains("CLASS:"), "{block}");
+
+        let sent = sent_after(BODY, occurrence("2026-06-22T07:00:00Z")).await;
+        let block = block_of(&sent, "SUMMARY:Only this one");
+        for line in &own[1..] {
+            assert_eq!(block.matches(line).count(), 1, "{line} in {block}");
+        }
+        assert!(!block.contains("CREATED"), "{block}");
+        assert!(
+            sent.contains(block_of(BODY, "SUMMARY:Weekly sync")),
+            "{sent}"
+        );
+    }
+
     /// The autumn overlap: a slot moved into the hour Berlin repeats has a
     /// wall time that names two instants. The write goes ahead and names that
     /// slot in UTC, which reads back as exactly that occurrence.
@@ -6992,7 +7118,7 @@ SUMMARY:Later that night\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
             });
             master.tzid = Some("Europe/Berlin".into());
             master.end_tzid = master.tzid.clone();
-            master.occurrence_shift_minutes = Some(60);
+            move_occurrences(BODY, master, Some(60));
         })
         .await;
         assert!(
@@ -7037,7 +7163,7 @@ END:VCALENDAR\r\n";
         ));
         master.tzid = Some("Europe/Berlin".into());
         master.end_tzid = master.tzid.clone();
-        master.occurrence_shift_minutes = Some(-1380);
+        move_occurrences(BODY, &mut master, Some(-1380));
         let err = update_event(
             &client(),
             master,
