@@ -265,20 +265,27 @@ async fn status_failure(response: Response) -> CaldavError {
 /// base URL.
 #[cfg(test)]
 pub(crate) async fn first_attempt_lost_then(reply: &'static [u8]) -> String {
+    answers([None, Some(String::from_utf8_lossy(reply).into())]).await
+}
+
+/// A server that reads one request of each connection and answers it with the
+/// next of `replies`, or dies without an answer. Returns its base URL.
+#[cfg(test)]
+pub(crate) async fn answers<const N: usize>(replies: [Option<String>; N]) -> String {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     tokio::spawn(async move {
-        if let Ok((mut sock, _)) = listener.accept().await {
+        for reply in replies {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                return;
+            };
             let mut buf = [0u8; 4096];
             let _ = sock.read(&mut buf).await;
-            drop(sock);
-        }
-        if let Ok((mut sock, _)) = listener.accept().await {
-            let mut buf = [0u8; 4096];
-            let _ = sock.read(&mut buf).await;
-            let _ = sock.write_all(reply).await;
-            let _ = sock.shutdown().await;
+            if let Some(reply) = reply {
+                let _ = sock.write_all(reply.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            }
         }
     });
     base
